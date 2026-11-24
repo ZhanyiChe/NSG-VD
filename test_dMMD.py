@@ -8,6 +8,7 @@ from utils.train_utils import *
 from utils.data_utils import *
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
+    score_fixed_random_average_batch,
     select_and_score_adaptive_batch,
 )
 from utils.adaptive_mmd import precompute_candidate_kernel_matrix
@@ -25,6 +26,7 @@ from utils.clip_video_features import (
     resolve_video_frame_paths,
 )
 from utils.reference_selection import (
+    build_fixed_random_groups,
     normalize_video_id,
     validate_reference_selection_mode,
 )
@@ -36,6 +38,7 @@ import hydra
 from tabulate import tabulate
 import torch
 import copy
+import hashlib
 import math
 import os
 import pandas as pd
@@ -50,6 +53,7 @@ from sklearn.metrics import (
 
 
 _CLIP_REFERENCE_MODES = frozenset({"clip_topn", "clip_bottomn"})
+_FIXED_RANDOM_AVERAGE_MODE = "fixed_random_average"
 _CLIP_FRAME_SOURCE = "existing_nsg_vd_8_frame_cache"
 _SCORING_MODES = frozenset({"mmd", "krq_only"})
 
@@ -468,6 +472,55 @@ def _build_adaptive_reference_pool(
     )
 
 
+def _fixed_random_groups_hash(fixed_random_groups):
+    hasher = hashlib.sha256()
+    for group in fixed_random_groups:
+        hasher.update(f"{group.group_number}\0{group.group_seed}\0".encode("utf-8"))
+        for selection in group.selections:
+            hasher.update(
+                (
+                    f"{selection.rank}\0{selection.candidate_index}\0"
+                    f"{selection.reference_id}\0"
+                ).encode("utf-8")
+            )
+    return hasher.hexdigest()
+
+
+def _save_fixed_random_outputs(
+        cfg,
+        fixed_random_groups,
+        reference_groups_hash,
+        group_score_rows):
+    os.makedirs(cfg.log_path, exist_ok=True)
+    group_rows = []
+    group_num = len(fixed_random_groups)
+    group_size = len(fixed_random_groups[0].selections)
+    for group in fixed_random_groups:
+        for selection in group.selections:
+            group_rows.append({
+                "group_number": group.group_number,
+                "group_seed": group.group_seed,
+                "position": selection.rank,
+                "reference_id": selection.reference_id,
+                "candidate_index": selection.candidate_index,
+                "group_num": group_num,
+                "group_size": group_size,
+                "reference_groups_hash": reference_groups_hash,
+            })
+    groups_path = os.path.join(
+        cfg.log_path,
+        cfg.reference_selection.random_groups_output_file,
+    )
+    pd.DataFrame(group_rows).to_csv(groups_path, index=False)
+    group_scores_path = os.path.join(
+        cfg.log_path,
+        cfg.reference_selection.random_group_scores_output_file,
+    )
+    pd.DataFrame(group_score_rows).to_csv(group_scores_path, index=False)
+    logger.success(f"Fixed random reference groups saved to {groups_path}")
+    logger.success(f"Fixed random group scores saved to {group_scores_path}")
+
+
 def _classification_metrics(
         real_scores,
         fake_scores,
@@ -539,6 +592,8 @@ def _score_adaptive_query_loader(
         checkpoint_path,
         checkpoint_hash,
         clip_cache=None,
+        fixed_random_groups=None,
+        reference_groups_hash=None,
         scoring_mode="mmd",
         scoring_threshold=1.0):
     device = next(model.parameters()).device
@@ -569,20 +624,37 @@ def _score_adaptive_query_loader(
                 )
             query_clip_embeddings = clip_cache.load_many(query_ids)
 
-        batch_result = select_and_score_adaptive_batch(
-            reference_pool,
-            query_ids,
-            query_raw,
-            query_deep,
-            selection_mode,
-            int(selection_cfg.top_n),
-            int(selection_cfg.random_seed),
-            model.sigma,
-            model.sigma0_u,
-            model.ep,
-            model.is_smooth,
-            query_clip_embeddings=query_clip_embeddings,
-        )
+        if selection_mode == _FIXED_RANDOM_AVERAGE_MODE:
+            if fixed_random_groups is None or reference_groups_hash is None:
+                raise ValueError(
+                    "fixed_random_average requires pre-generated reference groups"
+                )
+            batch_result = score_fixed_random_average_batch(
+                reference_pool,
+                fixed_random_groups,
+                query_ids,
+                query_raw,
+                query_deep,
+                model.sigma,
+                model.sigma0_u,
+                model.ep,
+                model.is_smooth,
+            )
+        else:
+            batch_result = select_and_score_adaptive_batch(
+                reference_pool,
+                query_ids,
+                query_raw,
+                query_deep,
+                selection_mode,
+                int(selection_cfg.top_n),
+                int(selection_cfg.random_seed),
+                model.sigma,
+                model.sigma0_u,
+                model.ep,
+                model.is_smooth,
+                query_clip_embeddings=query_clip_embeddings,
+            )
         batch_mmd_scores = batch_result.scores.detach().cpu()
         batch_mean_krr = batch_result.mean_krr.detach().cpu()
         batch_mean_krq = batch_result.mean_krq.detach().cpu()
@@ -608,8 +680,17 @@ def _score_adaptive_query_loader(
         batch_predictions = (batch_decision_scores > scoring_threshold).int()
         scores.append(batch_decision_scores)
 
+        if selection_mode == _FIXED_RANDOM_AVERAGE_MODE:
+            batch_group_scores = batch_result.group_scores.detach().cpu()
+            batch_group_mean_krr = batch_result.group_mean_krr.detach().cpu()
+            batch_group_mean_krq = batch_result.group_mean_krq.detach().cpu()
+            batch_group_kqq = batch_result.group_kqq.detach().cpu()
+            batch_mmd_score_std = batch_result.mmd_score_std.detach().cpu()
+            batch_mmd_score_min = batch_result.mmd_score_min.detach().cpu()
+            batch_mmd_score_max = batch_result.mmd_score_max.detach().cpu()
+
         for index, query_id in enumerate(query_ids):
-            query_rows.append({
+            query_row = {
                 "generator": generator_name,
                 "query_id": query_id,
                 "query_label": query_label,
@@ -622,25 +703,59 @@ def _score_adaptive_query_loader(
                 "prediction": int(batch_predictions[index]),
                 "threshold": float(scoring_threshold),
                 "reference_mode": selection_mode,
-                "top_n": int(selection_cfg.top_n),
-                "random_seed": int(selection_cfg.random_seed),
-                "candidate_pool_size": len(reference_pool.video_ids),
-                "checkpoint_path": checkpoint_path,
-                "checkpoint_hash": checkpoint_hash,
-            })
-            for selection in batch_result.selections[index]:
-                selection_rows.append({
-                    "generator": generator_name,
-                    "query_id": query_id,
-                    "query_label": query_label,
-                    "reference_id": selection.reference_id,
-                    "candidate_index": selection.candidate_index,
-                    "rank": selection.rank,
-                    "clip_similarity": selection.similarity,
-                    "reference_mode": selection_mode,
+            }
+            if selection_mode == _FIXED_RANDOM_AVERAGE_MODE:
+                query_row.update({
+                    "random_seed": int(selection_cfg.random_seed),
+                    "candidate_pool_size": len(reference_pool.video_ids),
+                    "checkpoint_path": checkpoint_path,
+                    "checkpoint_hash": checkpoint_hash,
+                    "group_num": len(fixed_random_groups),
+                    "group_size": len(fixed_random_groups[0].selections),
+                    "mmd_score_std": float(batch_mmd_score_std[index]),
+                    "mmd_score_min": float(batch_mmd_score_min[index]),
+                    "mmd_score_max": float(batch_mmd_score_max[index]),
+                    "reference_groups_hash": reference_groups_hash,
+                })
+                for group_index, group in enumerate(fixed_random_groups):
+                    selection_rows.append({
+                        "generator": generator_name,
+                        "query_id": query_id,
+                        "query_label": query_label,
+                        "group_number": group.group_number,
+                        "group_seed": group.group_seed,
+                        "mmd_score": float(batch_group_scores[group_index, index]),
+                        "mean_krr": float(batch_group_mean_krr[group_index, index]),
+                        "mean_krq": float(batch_group_mean_krq[group_index, index]),
+                        "kqq": float(batch_group_kqq[group_index, index]),
+                        "reference_mode": selection_mode,
+                        "group_num": len(fixed_random_groups),
+                        "group_size": len(group.selections),
+                        "random_seed": int(selection_cfg.random_seed),
+                        "reference_groups_hash": reference_groups_hash,
+                    })
+            else:
+                query_row.update({
                     "top_n": int(selection_cfg.top_n),
                     "random_seed": int(selection_cfg.random_seed),
+                    "candidate_pool_size": len(reference_pool.video_ids),
+                    "checkpoint_path": checkpoint_path,
+                    "checkpoint_hash": checkpoint_hash,
                 })
+                for selection in batch_result.selections[index]:
+                    selection_rows.append({
+                        "generator": generator_name,
+                        "query_id": query_id,
+                        "query_label": query_label,
+                        "reference_id": selection.reference_id,
+                        "candidate_index": selection.candidate_index,
+                        "rank": selection.rank,
+                        "clip_similarity": selection.similarity,
+                        "reference_mode": selection_mode,
+                        "top_n": int(selection_cfg.top_n),
+                        "random_seed": int(selection_cfg.random_seed),
+                    })
+            query_rows.append(query_row)
 
     if not scores:
         raise RuntimeError(f"query loader is empty for {generator_name}, label={query_label}")
@@ -811,6 +926,8 @@ def main(cfg: DictConfig):
     # ----------------------------------- Data ----------------------------------- #
     generation_models = get_generation_models(cfg.data.dataset_name)
     original_reference_options = None
+    fixed_random_groups = None
+    reference_groups_hash = None
     if is_adaptive:
         if cfg.data.get("ref_models", None) is not None:
             raise ValueError(
@@ -946,11 +1063,29 @@ def main(cfg: DictConfig):
             int(cfg.reference_selection.kernel_block_size),
             clip_cache=candidate_clip_cache,
         )
-        logger.info(
-            f"Reference candidate pool: requested={cfg.reference_selection.candidate_pool_size}, "
-            f"effective={len(reference_pool.video_ids)}, top_n={cfg.reference_selection.top_n}, "
-            f"split={cfg.data.ref_mode}"
-        )
+        if reference_mode == _FIXED_RANDOM_AVERAGE_MODE:
+            fixed_random_groups = build_fixed_random_groups(
+                reference_pool.video_ids,
+                group_num=int(cfg.reference_selection.group_num),
+                group_size=int(cfg.reference_selection.group_size),
+                random_seed=int(cfg.reference_selection.random_seed),
+            )
+            reference_groups_hash = _fixed_random_groups_hash(fixed_random_groups)
+            logger.info(
+                "Reference candidate pool: "
+                f"requested={cfg.reference_selection.candidate_pool_size}, "
+                f"effective={len(reference_pool.video_ids)}, "
+                f"group_num={cfg.reference_selection.group_num}, "
+                f"group_size={cfg.reference_selection.group_size}, "
+                f"split={cfg.data.ref_mode}, "
+                f"reference_groups_hash={reference_groups_hash}"
+            )
+        else:
+            logger.info(
+                f"Reference candidate pool: requested={cfg.reference_selection.candidate_pool_size}, "
+                f"effective={len(reference_pool.video_ids)}, top_n={cfg.reference_selection.top_n}, "
+                f"split={cfg.data.ref_mode}"
+            )
     elif cfg.data.get("ref_models", None) is not None and cfg.data.get("ref_ratio", None) is not None:
         feature_ref, ref_data = get_ref_features_multi_source(
             model,
@@ -990,6 +1125,8 @@ def main(cfg: DictConfig):
                 checkpoint_path=checkpoint_path,
                 checkpoint_hash=checkpoint_hash,
                 clip_cache=query_clip_cache,
+                fixed_random_groups=fixed_random_groups,
+                reference_groups_hash=reference_groups_hash,
                 scoring_mode=scoring_mode,
                 scoring_threshold=scoring_threshold,
             )
@@ -1041,12 +1178,22 @@ def main(cfg: DictConfig):
             "threshold": scoring_threshold,
             "reference_mode": reference_mode,
             "reference_size": (
-                int(cfg.reference_selection.top_n)
-                if is_adaptive else int(feature_ref.shape[0])
+                int(cfg.reference_selection.group_size)
+                if reference_mode == _FIXED_RANDOM_AVERAGE_MODE
+                else (
+                    int(cfg.reference_selection.top_n)
+                    if is_adaptive else int(feature_ref.shape[0])
+                )
             ),
             "checkpoint_path": checkpoint_path,
             "checkpoint_hash": checkpoint_hash,
         }
+        if reference_mode == _FIXED_RANDOM_AVERAGE_MODE:
+            summary_row.update({
+                "group_num": len(fixed_random_groups),
+                "group_size": len(fixed_random_groups[0].selections),
+                "reference_groups_hash": reference_groups_hash,
+            })
         pd.DataFrame([summary_row]).to_csv(summary_path, index=False)
 
         query_score_path = os.path.join(
@@ -1054,7 +1201,14 @@ def main(cfg: DictConfig):
             cfg.reference_selection.query_score_output_file,
         )
         pd.DataFrame(query_rows).to_csv(query_score_path, index=False)
-        if is_adaptive:
+        if reference_mode == _FIXED_RANDOM_AVERAGE_MODE:
+            _save_fixed_random_outputs(
+                cfg,
+                fixed_random_groups,
+                reference_groups_hash,
+                all_selection_rows,
+            )
+        elif is_adaptive:
             selection_path = os.path.join(
                 cfg.log_path,
                 cfg.reference_selection.selection_output_file,
@@ -1111,6 +1265,8 @@ def main(cfg: DictConfig):
                     regression_model=regression_model,
                     scoring_mode=scoring_mode,
                     scoring_threshold=scoring_threshold,
+                    fixed_random_groups=fixed_random_groups,
+                    reference_groups_hash=reference_groups_hash,
                 )
                 all_query_rows.extend(query_rows)
                 all_selection_rows.extend(selection_rows)
@@ -1183,7 +1339,14 @@ def main(cfg: DictConfig):
         )
         pd.DataFrame(all_query_rows).to_csv(query_score_path, index=False)
         logger.success(f"Query scores saved to {query_score_path}")
-    if is_adaptive:
+    if reference_mode == _FIXED_RANDOM_AVERAGE_MODE:
+        _save_fixed_random_outputs(
+            cfg,
+            fixed_random_groups,
+            reference_groups_hash,
+            all_selection_rows,
+        )
+    elif is_adaptive:
         selection_path = os.path.join(
             cfg.log_path,
             cfg.reference_selection.selection_output_file,
@@ -1412,8 +1575,10 @@ def test_adaptive_dMMD(
         fake_clip_cache=None,
         regression_model=None,
         scoring_mode="mmd",
-        scoring_threshold=1.0):
-    """Evaluate real and fake queries with one selected reference set per query."""
+        scoring_threshold=1.0,
+        fixed_random_groups=None,
+        reference_groups_hash=None):
+    """Evaluate real and fake queries with one adaptive reference policy."""
 
     model.eval()
     real_scores, real_query_rows, real_selection_rows = _score_adaptive_query_loader(
@@ -1427,6 +1592,8 @@ def test_adaptive_dMMD(
         checkpoint_path=checkpoint_path,
         checkpoint_hash=checkpoint_hash,
         clip_cache=real_clip_cache,
+        fixed_random_groups=fixed_random_groups,
+        reference_groups_hash=reference_groups_hash,
         scoring_mode=scoring_mode,
         scoring_threshold=scoring_threshold,
     )
@@ -1441,6 +1608,8 @@ def test_adaptive_dMMD(
         checkpoint_path=checkpoint_path,
         checkpoint_hash=checkpoint_hash,
         clip_cache=fake_clip_cache,
+        fixed_random_groups=fixed_random_groups,
+        reference_groups_hash=reference_groups_hash,
         scoring_mode=scoring_mode,
         scoring_threshold=scoring_threshold,
     )

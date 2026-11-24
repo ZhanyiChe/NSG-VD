@@ -40,12 +40,14 @@ data:
   val_batch_size: 24
 
 reference_selection:
-  mode: original # original | fixed_topn | random_topn | clip_topn | clip_bottomn
+  mode: original # original | fixed_topn | random_topn | fixed_random_average | clip_topn | clip_bottomn
   save_original_query_scores: false
   auto_cache_query_features: true
   top_n: 100
   candidate_pool_size: 1000
   random_seed: ${seed}
+  group_num: 5 # fixed_random_average only
+  group_size: 100 # fixed_random_average only
   clip_model_name: "ViT-L-14"
   clip_pretrained: "datacomp_xl_s13b_b90k"
   clip_num_frames: 8
@@ -54,6 +56,8 @@ reference_selection:
   feature_cache_dir: "${data.data_path}/clip_features"
   selection_output_file: "reference_selection.csv"
   query_score_output_file: "query_scores.csv"
+  random_groups_output_file: "fixed_random_reference_groups.csv"
+  random_group_scores_output_file: "fixed_random_group_scores.csv"
 
 original_reference:
   split: "val" # train | val | test

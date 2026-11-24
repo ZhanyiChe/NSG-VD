@@ -7,7 +7,9 @@ import torch
 
 from utils.adaptive_mmd import fast_adaptive_mmd_components
 from utils.reference_selection import (
+    FixedRandomReferenceGroup,
     ReferenceSelection,
+    normalize_video_id,
     select_clip_bottomn,
     select_clip_topn,
     select_fixed_topn,
@@ -52,6 +54,23 @@ class AdaptiveBatchResult:
     mean_krq: torch.Tensor
     kqq: torch.Tensor
     selections: Tuple[Tuple[ReferenceSelection, ...], ...]
+
+
+@dataclass(frozen=True)
+class FixedRandomAverageBatchResult:
+    """Averaged components and per-group details for shared random groups."""
+
+    scores: torch.Tensor
+    mean_krr: torch.Tensor
+    mean_krq: torch.Tensor
+    kqq: torch.Tensor
+    mmd_score_std: torch.Tensor
+    mmd_score_min: torch.Tensor
+    mmd_score_max: torch.Tensor
+    group_scores: torch.Tensor
+    group_mean_krr: torch.Tensor
+    group_mean_krq: torch.Tensor
+    group_kqq: torch.Tensor
 
 
 @torch.no_grad()
@@ -150,4 +169,100 @@ def select_and_score_adaptive_batch(
         mean_krq=mmd.mean_krq,
         kqq=mmd.kqq,
         selections=tuple(batch_selections),
+    )
+
+
+@torch.no_grad()
+def score_fixed_random_average_batch(
+    reference_pool: AdaptiveReferencePool,
+    fixed_random_groups: Sequence[FixedRandomReferenceGroup],
+    query_ids: Sequence[str],
+    query_raw_features: torch.Tensor,
+    query_deep_features: torch.Tensor,
+    sigma,
+    sigma0,
+    epsilon,
+    is_smooth: bool,
+) -> FixedRandomAverageBatchResult:
+    """Average exact MMD components over reference groups shared by all queries."""
+
+    if not fixed_random_groups:
+        raise ValueError("fixed_random_groups must not be empty")
+    if len(query_ids) != query_raw_features.shape[0]:
+        raise ValueError("query ID count does not match raw query features")
+    if len(query_ids) != query_deep_features.shape[0]:
+        raise ValueError("query ID count does not match deep query features")
+
+    candidate_ids = {
+        normalize_video_id(video_id) for video_id in reference_pool.video_ids
+    }
+    overlapping_query_ids = [
+        query_id
+        for query_id in query_ids
+        if normalize_video_id(query_id) in candidate_ids
+    ]
+    if overlapping_query_ids:
+        raise ValueError(
+            "fixed_random_average requires disjoint query and reference pools; "
+            f"overlapping query IDs: {overlapping_query_ids[:10]}"
+        )
+
+    group_scores = []
+    group_mean_krr = []
+    group_mean_krq = []
+    group_kqq = []
+    batch_size = len(query_ids)
+    for group in fixed_random_groups:
+        if not group.selections:
+            raise ValueError(
+                f"fixed random group {group.group_number} must not be empty"
+            )
+        for selection in group.selections:
+            if not 0 <= selection.candidate_index < len(reference_pool.video_ids):
+                raise IndexError(
+                    f"group {group.group_number} contains an out-of-range candidate index"
+                )
+            expected_id = reference_pool.video_ids[selection.candidate_index]
+            if selection.reference_id != expected_id:
+                raise ValueError(
+                    f"group {group.group_number} reference ID and candidate index are misaligned"
+                )
+        selected_indices = torch.tensor(
+            [selection.candidate_index for selection in group.selections],
+            dtype=torch.long,
+            device=query_deep_features.device,
+        ).unsqueeze(0).expand(batch_size, -1)
+        components = fast_adaptive_mmd_components(
+            reference_pool.deep_features,
+            reference_pool.raw_features,
+            query_deep_features,
+            query_raw_features,
+            selected_indices,
+            reference_pool.kernel_matrix,
+            sigma,
+            sigma0,
+            epsilon,
+            is_smooth=is_smooth,
+        )
+        group_scores.append(components.scores)
+        group_mean_krr.append(components.mean_krr)
+        group_mean_krq.append(components.mean_krq)
+        group_kqq.append(components.kqq)
+
+    group_scores = torch.stack(group_scores)
+    group_mean_krr = torch.stack(group_mean_krr)
+    group_mean_krq = torch.stack(group_mean_krq)
+    group_kqq = torch.stack(group_kqq)
+    return FixedRandomAverageBatchResult(
+        scores=group_scores.mean(dim=0),
+        mean_krr=group_mean_krr.mean(dim=0),
+        mean_krq=group_mean_krq.mean(dim=0),
+        kqq=group_kqq.mean(dim=0),
+        mmd_score_std=group_scores.std(dim=0, unbiased=False),
+        mmd_score_min=group_scores.min(dim=0).values,
+        mmd_score_max=group_scores.max(dim=0).values,
+        group_scores=group_scores,
+        group_mean_krr=group_mean_krr,
+        group_mean_krq=group_mean_krq,
+        group_kqq=group_kqq,
     )

@@ -1,3 +1,4 @@
+import csv
 from types import SimpleNamespace
 from pathlib import Path
 import tempfile
@@ -13,10 +14,12 @@ from test_dMMD import (
     _cache_query_clip_features,
     _collect_query_clip_cache_requests,
     _evaluation_mode,
+    _fixed_random_groups_hash,
     _merge_clip_cache_requests,
     _original_reference_options,
     _real_only_metrics,
     _reference_selection_mode,
+    _save_fixed_random_outputs,
     _scoring_options,
     _score_original_real_query_loader,
     test_adaptive_dMMD,
@@ -24,6 +27,7 @@ from test_dMMD import (
 )
 from utils.adaptive_evaluation import AdaptiveReferencePool
 from utils.adaptive_mmd import precompute_candidate_kernel_matrix
+from utils.reference_selection import build_fixed_random_groups
 
 
 class _QueryDataset(Dataset):
@@ -113,6 +117,24 @@ class AdaptiveTestEntryTest(unittest.TestCase):
         self.assertTrue(all(row["reference_mode"] == "random_topn" for row in query_rows))
         self.assertTrue(all(row["checkpoint_hash"] == "abc123" for row in query_rows))
         self.assertTrue(all(row["kqq"] == 1.0 for row in query_rows))
+        self.assertEqual(
+            set(query_rows[0]),
+            {
+                "generator", "query_id", "query_label", "mmd_score",
+                "decision_score", "score_mode", "mean_krr", "mean_krq",
+                "kqq", "prediction", "threshold", "reference_mode",
+                "top_n", "random_seed", "candidate_pool_size",
+                "checkpoint_path", "checkpoint_hash",
+            },
+        )
+        self.assertEqual(
+            set(selection_rows[0]),
+            {
+                "generator", "query_id", "query_label", "reference_id",
+                "candidate_index", "rank", "clip_similarity",
+                "reference_mode", "top_n", "random_seed",
+            },
+        )
         for row in query_rows:
             self.assertAlmostEqual(
                 row["mmd_score"],
@@ -181,6 +203,97 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             {row["candidate_index"] for row in selection_rows},
             {0, 1},
         )
+
+    def test_fixed_random_average_returns_averaged_and_per_group_scores(self):
+        groups = build_fixed_random_groups(
+            self.pool.video_ids,
+            group_num=3,
+            group_size=2,
+            random_seed=42,
+        )
+        groups_hash = _fixed_random_groups_hash(groups)
+
+        metrics, query_rows, group_score_rows = test_adaptive_dMMD(
+            self.model,
+            self.loaders,
+            self.pool,
+            "fixed_random_average",
+            self.selection_cfg,
+            "SyntheticGenerator",
+            "/tmp/checkpoint.pth",
+            "abc123",
+            fixed_random_groups=groups,
+            reference_groups_hash=groups_hash,
+        )
+
+        self.assertEqual(set(metrics), {"precision", "recall", "f1", "accuracy", "auroc"})
+        self.assertEqual(len(query_rows), 4)
+        self.assertEqual(len(group_score_rows), 4 * len(groups))
+        self.assertTrue(all(row["group_num"] == 3 for row in query_rows))
+        self.assertTrue(all(row["group_size"] == 2 for row in query_rows))
+        self.assertTrue(all("top_n" not in row for row in query_rows))
+        self.assertTrue(
+            all(row["reference_groups_hash"] == groups_hash for row in query_rows)
+        )
+        for row in query_rows:
+            self.assertAlmostEqual(
+                row["mmd_score"],
+                row["mean_krr"] - 2 * row["mean_krq"] + row["kqq"],
+                places=6,
+            )
+            matching_scores = [
+                item["mmd_score"]
+                for item in group_score_rows
+                if item["query_id"] == row["query_id"]
+                and item["query_label"] == row["query_label"]
+            ]
+            self.assertEqual(len(matching_scores), 3)
+            self.assertAlmostEqual(
+                row["mmd_score"],
+                sum(matching_scores) / len(matching_scores),
+                places=6,
+            )
+            self.assertAlmostEqual(row["mmd_score_min"], min(matching_scores))
+            self.assertAlmostEqual(row["mmd_score_max"], max(matching_scores))
+
+    def test_fixed_random_outputs_are_compact_and_auditable(self):
+        groups = build_fixed_random_groups(
+            self.pool.video_ids,
+            group_num=3,
+            group_size=2,
+            random_seed=42,
+        )
+        groups_hash = _fixed_random_groups_hash(groups)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            cfg = OmegaConf.create({
+                "log_path": temporary_directory,
+                "reference_selection": {
+                    "random_groups_output_file": "fixed_random_reference_groups.csv",
+                    "random_group_scores_output_file": "fixed_random_group_scores.csv",
+                },
+            })
+            score_rows = [{
+                "query_id": "query",
+                "group_number": 1,
+                "mmd_score": 0.5,
+            }]
+            _save_fixed_random_outputs(cfg, groups, groups_hash, score_rows)
+
+            groups_path = Path(temporary_directory) / "fixed_random_reference_groups.csv"
+            scores_path = Path(temporary_directory) / "fixed_random_group_scores.csv"
+            with groups_path.open(newline="") as file:
+                saved_groups = list(csv.DictReader(file))
+            with scores_path.open(newline="") as file:
+                saved_scores = list(csv.DictReader(file))
+
+            self.assertEqual(len(saved_groups), 3 * 2)
+            self.assertEqual(len(saved_scores), 1)
+            self.assertEqual(
+                {row["reference_groups_hash"] for row in saved_groups},
+                {groups_hash},
+            )
+            self.assertEqual({row["group_num"] for row in saved_groups}, {"3"})
+            self.assertEqual({row["group_size"] for row in saved_groups}, {"2"})
 
     def test_original_mode_can_return_id_aligned_query_rows(self):
         legacy_metrics = run_legacy_dMMD(

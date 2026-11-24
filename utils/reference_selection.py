@@ -17,7 +17,14 @@ import torch
 
 
 REFERENCE_SELECTION_MODES = frozenset(
-    {"original", "fixed_topn", "random_topn", "clip_topn", "clip_bottomn"}
+    {
+        "original",
+        "fixed_topn",
+        "random_topn",
+        "fixed_random_average",
+        "clip_topn",
+        "clip_bottomn",
+    }
 )
 _VIDEO_EXTENSIONS = frozenset({".avi", ".gif", ".mkv", ".mov", ".mp4", ".webm"})
 
@@ -30,6 +37,15 @@ class ReferenceSelection:
     candidate_index: int
     rank: int
     similarity: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class FixedRandomReferenceGroup:
+    """One pre-generated random reference group shared by every query."""
+
+    group_number: int
+    group_seed: int
+    selections: Tuple[ReferenceSelection, ...]
 
 
 def validate_reference_selection_mode(mode: str) -> str:
@@ -146,6 +162,62 @@ def select_random_topn(
         )
         for rank, candidate_index in enumerate(selected_indices, start=1)
     )
+
+
+def build_fixed_random_groups(
+    candidate_ids: Sequence[str],
+    group_num: int,
+    group_size: int,
+    random_seed: int,
+) -> Tuple[FixedRandomReferenceGroup, ...]:
+    """Build deterministic random groups that are shared by every query.
+
+    Sampling is without replacement inside each group.  Different groups are
+    independent and may therefore contain some of the same references.  A
+    local ``random.Random`` instance keeps this helper from changing global
+    random state.
+    """
+
+    _validate_candidates(candidate_ids)
+    for name, value in (("group_num", group_num), ("group_size", group_size)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an integer, got {type(value).__name__}.")
+        if value <= 0:
+            raise ValueError(f"{name} must be positive, got {value}.")
+    if isinstance(random_seed, bool) or not isinstance(random_seed, int):
+        raise TypeError(
+            f"random_seed must be an integer, got {type(random_seed).__name__}."
+        )
+    if group_size > len(candidate_ids):
+        raise ValueError(
+            f"Cannot build groups with group_size={group_size}: "
+            f"only {len(candidate_ids)} candidates are available."
+        )
+
+    groups = []
+    candidate_indices = range(len(candidate_ids))
+    for group_offset in range(group_num):
+        group_seed = random_seed + group_offset
+        selected_indices = random.Random(group_seed).sample(
+            candidate_indices,
+            group_size,
+        )
+        selections = tuple(
+            ReferenceSelection(
+                reference_id=candidate_ids[candidate_index],
+                candidate_index=candidate_index,
+                rank=rank,
+            )
+            for rank, candidate_index in enumerate(selected_indices, start=1)
+        )
+        groups.append(
+            FixedRandomReferenceGroup(
+                group_number=group_offset + 1,
+                group_seed=group_seed,
+                selections=selections,
+            )
+        )
+    return tuple(groups)
 
 
 def select_fixed_topn(

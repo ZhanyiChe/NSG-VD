@@ -4,12 +4,14 @@ import torch
 
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
+    score_fixed_random_average_batch,
     select_and_score_adaptive_batch,
 )
 from utils.adaptive_mmd import (
     precompute_candidate_kernel_matrix,
     slow_adaptive_mmd_scores,
 )
+from utils.reference_selection import build_fixed_random_groups
 
 
 class AdaptiveEvaluationTest(unittest.TestCase):
@@ -163,6 +165,70 @@ class AdaptiveEvaluationTest(unittest.TestCase):
 
         self.assertEqual(first.selections, second.selections)
         torch.testing.assert_close(first.scores, second.scores)
+
+    def test_fixed_random_average_matches_manual_group_average(self):
+        groups = build_fixed_random_groups(
+            self.pool.video_ids,
+            group_num=3,
+            group_size=2,
+            random_seed=42,
+        )
+        result = score_fixed_random_average_batch(
+            self.pool,
+            groups,
+            query_ids=["query"],
+            query_raw_features=self.query_raw,
+            query_deep_features=self.query_deep,
+            sigma=self.sigma,
+            sigma0=self.sigma0,
+            epsilon=self.epsilon,
+            is_smooth=True,
+        )
+
+        manual_scores = []
+        for group in groups:
+            indices = torch.tensor(
+                [[selection.candidate_index for selection in group.selections]]
+            )
+            manual_scores.append(
+                slow_adaptive_mmd_scores(
+                    self.candidate_deep,
+                    self.candidate_raw,
+                    self.query_deep,
+                    self.query_raw,
+                    indices,
+                    self.sigma,
+                    self.sigma0,
+                    self.epsilon,
+                )
+            )
+        manual_scores = torch.stack(manual_scores)
+
+        torch.testing.assert_close(result.group_scores, manual_scores)
+        torch.testing.assert_close(result.scores, manual_scores.mean(dim=0))
+        torch.testing.assert_close(
+            result.scores,
+            result.mean_krr - 2 * result.mean_krq + result.kqq,
+        )
+        torch.testing.assert_close(
+            result.mmd_score_std,
+            manual_scores.std(dim=0, unbiased=False),
+        )
+
+    def test_fixed_random_average_rejects_query_reference_overlap(self):
+        groups = build_fixed_random_groups(self.pool.video_ids, 1, 2, 42)
+        with self.assertRaisesRegex(ValueError, "disjoint query and reference pools"):
+            score_fixed_random_average_batch(
+                self.pool,
+                groups,
+                query_ids=["A"],
+                query_raw_features=self.query_raw,
+                query_deep_features=self.query_deep,
+                sigma=self.sigma,
+                sigma0=self.sigma0,
+                epsilon=self.epsilon,
+                is_smooth=True,
+            )
 
     def test_clip_mode_requires_both_candidate_and_query_embeddings(self):
         pool_without_clip = AdaptiveReferencePool(

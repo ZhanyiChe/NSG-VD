@@ -4,6 +4,7 @@ import unittest
 import torch
 
 from utils.reference_selection import (
+    build_fixed_random_groups,
     normalize_video_id,
     select_clip_bottomn,
     select_clip_topn,
@@ -20,6 +21,10 @@ class ReferenceSelectionTest(unittest.TestCase):
         self.assertEqual(
             validate_reference_selection_mode(" CLIP_BOTTOMN "),
             "clip_bottomn",
+        )
+        self.assertEqual(
+            validate_reference_selection_mode(" FIXED_RANDOM_AVERAGE "),
+            "fixed_random_average",
         )
         with self.assertRaisesRegex(ValueError, "Unsupported reference-selection mode"):
             validate_reference_selection_mode("nearest")
@@ -148,6 +153,41 @@ class ReferenceSelectionTest(unittest.TestCase):
 
         self.assertNotEqual(first, second)
         self.assertNotIn("query.mp4", [item.reference_id for item in first])
+
+    def test_fixed_random_groups_are_reproducible_and_use_local_rng(self):
+        candidate_ids = [f"candidate_{index}.mp4" for index in range(30)]
+
+        random.seed(1234)
+        expected_next_value = random.random()
+        random.seed(1234)
+
+        first = build_fixed_random_groups(candidate_ids, 3, 8, 42)
+        second = build_fixed_random_groups(candidate_ids, 3, 8, 42)
+
+        self.assertEqual(first, second)
+        self.assertEqual(random.random(), expected_next_value)
+        self.assertEqual([group.group_number for group in first], [1, 2, 3])
+        self.assertEqual([group.group_seed for group in first], [42, 43, 44])
+        self.assertTrue(
+            all(len({item.candidate_index for item in group.selections}) == 8 for group in first)
+        )
+
+    def test_fixed_random_groups_change_with_seed(self):
+        candidate_ids = [f"candidate_{index}.mp4" for index in range(30)]
+
+        first = build_fixed_random_groups(candidate_ids, 2, 8, 1)
+        second = build_fixed_random_groups(candidate_ids, 2, 8, 2)
+
+        self.assertNotEqual(first, second)
+
+    def test_fixed_random_groups_validate_sizes(self):
+        candidate_ids = ["a.mp4", "b.mp4"]
+        with self.assertRaisesRegex(ValueError, "group_num must be positive"):
+            build_fixed_random_groups(candidate_ids, 0, 1, 42)
+        with self.assertRaisesRegex(ValueError, "group_size must be positive"):
+            build_fixed_random_groups(candidate_ids, 1, 0, 42)
+        with self.assertRaisesRegex(ValueError, "only 2 candidates"):
+            build_fixed_random_groups(candidate_ids, 1, 3, 42)
 
     def test_selection_rejects_insufficient_candidates_after_exclusion(self):
         with self.assertRaisesRegex(ValueError, "only 1 of 2 candidates remain"):
