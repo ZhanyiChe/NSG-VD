@@ -24,6 +24,7 @@ REFERENCE_SELECTION_MODES = frozenset(
         "fixed_random_average",
         "clip_topn",
         "clip_bottomn",
+        "deep_feature_topn",
     }
 )
 _VIDEO_EXTENSIONS = frozenset({".avi", ".gif", ".mkv", ".mov", ".mp4", ".webm"})
@@ -353,6 +354,31 @@ def select_clip_topn(
             similarity=float(similarities[candidate_index]),
         )
         for rank, candidate_index in enumerate(ranked_indices, start=1)
+    )
+
+
+def select_deep_feature_topn(
+    candidate_ids: Sequence[str],
+    candidate_embeddings: torch.Tensor,
+    query_id: str,
+    query_embedding: torch.Tensor,
+    top_n: int,
+    normalization_tolerance: float = 1e-4,
+) -> Tuple[ReferenceSelection, ...]:
+    """Select references nearest in the normalized deep-feature space.
+
+    The ranking deliberately reuses the exact deterministic cosine rule used
+    by CLIP Top-N.  The separate public function keeps the feature provenance
+    explicit in configuration, logs, and tests.
+    """
+
+    return select_clip_topn(
+        candidate_ids,
+        candidate_embeddings,
+        query_id,
+        query_embedding,
+        top_n,
+        normalization_tolerance=normalization_tolerance,
     )
 
 

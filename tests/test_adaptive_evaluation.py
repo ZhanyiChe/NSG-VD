@@ -47,6 +47,11 @@ class AdaptiveEvaluationTest(unittest.TestCase):
             raw_features=self.candidate_raw,
             deep_features=self.candidate_deep,
             kernel_matrix=kernel,
+            normalized_deep_features=torch.nn.functional.normalize(
+                self.candidate_deep,
+                p=2,
+                dim=1,
+            ),
             clip_embeddings=clip_embeddings,
         )
 
@@ -117,6 +122,52 @@ class AdaptiveEvaluationTest(unittest.TestCase):
             self.query_deep,
             self.query_raw,
             torch.tensor([[3, 2]]),
+            self.sigma,
+            self.sigma0,
+            self.epsilon,
+        )
+        torch.testing.assert_close(result.scores, expected, rtol=1e-12, atol=1e-12)
+
+    def test_deep_feature_selection_flows_into_exact_mmd_score(self):
+        result = select_and_score_adaptive_batch(
+            self.pool,
+            query_ids=["query"],
+            query_raw_features=self.query_raw,
+            query_deep_features=self.query_deep,
+            mode="deep_feature_topn",
+            top_n=2,
+            random_seed=42,
+            sigma=self.sigma,
+            sigma0=self.sigma0,
+            epsilon=self.epsilon,
+            is_smooth=True,
+        )
+
+        normalized_candidates = self.pool.normalized_deep_features
+        normalized_query = torch.nn.functional.normalize(
+            self.query_deep,
+            p=2,
+            dim=1,
+        )[0]
+        similarities = torch.mv(normalized_candidates, normalized_query)
+        expected_indices = sorted(
+            range(len(self.pool.video_ids)),
+            key=lambda index: (
+                -float(similarities[index]),
+                self.pool.video_ids[index].casefold(),
+                index,
+            ),
+        )[:2]
+        self.assertEqual(
+            [selection.candidate_index for selection in result.selections[0]],
+            expected_indices,
+        )
+        expected = slow_adaptive_mmd_scores(
+            self.candidate_deep,
+            self.candidate_raw,
+            self.query_deep,
+            self.query_raw,
+            torch.tensor([expected_indices]),
             self.sigma,
             self.sigma0,
             self.epsilon,
@@ -310,6 +361,30 @@ class AdaptiveEvaluationTest(unittest.TestCase):
                 self.epsilon,
                 True,
                 query_clip_embeddings=torch.tensor([[1.0, 0.0]]),
+            )
+
+    def test_deep_feature_mode_requires_normalized_candidate_features(self):
+        pool_without_normalized_deep = AdaptiveReferencePool(
+            video_ids=self.pool.video_ids,
+            raw_features=self.pool.raw_features,
+            deep_features=self.pool.deep_features,
+            kernel_matrix=self.pool.kernel_matrix,
+        )
+        with self.assertRaisesRegex(
+                ValueError,
+                "normalized candidate deep features"):
+            select_and_score_adaptive_batch(
+                pool_without_normalized_deep,
+                ["query"],
+                self.query_raw,
+                self.query_deep,
+                "deep_feature_topn",
+                2,
+                0,
+                self.sigma,
+                self.sigma0,
+                self.epsilon,
+                True,
             )
 
 

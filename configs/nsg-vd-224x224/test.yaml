@@ -40,7 +40,7 @@ data:
   val_batch_size: 24
 
 reference_selection:
-  mode: original # original | fixed_topn | random_topn | fixed_random_average | clip_topn | clip_bottomn
+  mode: original # original | fixed_topn | random_topn | fixed_random_average | clip_topn | clip_bottomn | deep_feature_topn
   save_original_query_scores: false
   auto_cache_query_features: true
   top_n: 100

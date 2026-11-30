@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader, Dataset
 from omegaconf import OmegaConf
 
 from test_dMMD import (
+    _build_adaptive_reference_pool,
     _build_compact_fixed_random_reference_pool,
     _build_decision_scores,
     _cache_query_clip_features,
@@ -72,7 +73,7 @@ class AdaptiveTestEntryTest(unittest.TestCase):
     def setUp(self):
         candidate_raw = torch.tensor(
             [
-                [[0.0, 0.0]],
+                [[0.05, 0.0]],
                 [[0.2, 0.1]],
                 [[0.7, 0.8]],
                 [[1.0, 1.0]],
@@ -92,6 +93,11 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             raw_features=candidate_raw,
             deep_features=candidate_deep,
             kernel_matrix=kernel,
+            normalized_deep_features=torch.nn.functional.normalize(
+                candidate_deep,
+                p=2,
+                dim=1,
+            ),
         )
         self.model = _EvaluationModel()
         real = torch.tensor([[[0.1, 0.0]], [[0.3, 0.2]]])
@@ -179,6 +185,44 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             self.assertEqual(row["prediction"], int(row["decision_score"] > threshold))
             self.assertEqual(row["score_mode"], "krq_only")
             self.assertEqual(row["threshold"], threshold)
+
+    def test_deep_feature_topn_supports_krq_only_and_auditable_similarity(self):
+        threshold = 0.35
+        metrics, query_rows, selection_rows = test_adaptive_dMMD(
+            self.model,
+            self.loaders,
+            self.pool,
+            "deep_feature_topn",
+            self.selection_cfg,
+            "SyntheticGenerator",
+            "/tmp/checkpoint.pth",
+            "abc123",
+            scoring_mode="krq_only",
+            scoring_threshold=threshold,
+        )
+
+        self.assertEqual(set(metrics), {"precision", "recall", "f1", "accuracy", "auroc"})
+        self.assertEqual(len(query_rows), 4)
+        self.assertEqual(len(selection_rows), 4 * self.selection_cfg.top_n)
+        self.assertTrue(
+            all(row["reference_mode"] == "deep_feature_topn" for row in query_rows)
+        )
+        self.assertTrue(
+            all("deep_feature_similarity" in row for row in selection_rows)
+        )
+        self.assertTrue(all("clip_similarity" not in row for row in selection_rows))
+        for row in query_rows:
+            self.assertAlmostEqual(
+                row["mmd_score"],
+                row["mean_krr"] - 2 * row["mean_krq"] + row["kqq"],
+                places=6,
+            )
+            self.assertAlmostEqual(
+                row["decision_score"],
+                1.0 - row["mean_krq"],
+                places=6,
+            )
+            self.assertEqual(row["prediction"], int(row["decision_score"] > threshold))
 
     def test_fixed_mode_uses_one_shared_reference_set(self):
         metrics, query_rows, selection_rows = test_adaptive_dMMD(
@@ -297,6 +341,40 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             .mean()
         )
         torch.testing.assert_close(compact_pool.group_mean_krr[0], expected_krr)
+
+    def test_full_reference_pool_normalizes_deep_features_only_when_requested(self):
+        candidate_loader = DataLoader(
+            _QueryDataset(self.pool.raw_features, 0, "candidate"),
+            batch_size=2,
+            shuffle=False,
+        )
+
+        legacy_pool = _build_adaptive_reference_pool(
+            self.model,
+            candidate_loader,
+            torch.device("cpu"),
+            kernel_block_size=2,
+        )
+        self.assertIsNone(legacy_pool.normalized_deep_features)
+
+        deep_selection_pool = _build_adaptive_reference_pool(
+            self.model,
+            candidate_loader,
+            torch.device("cpu"),
+            kernel_block_size=2,
+            normalize_deep_features=True,
+        )
+        torch.testing.assert_close(
+            deep_selection_pool.deep_features,
+            legacy_pool.deep_features,
+        )
+        torch.testing.assert_close(
+            torch.linalg.vector_norm(
+                deep_selection_pool.normalized_deep_features,
+                dim=1,
+            ),
+            torch.ones(len(self.pool.video_ids)),
+        )
 
     def test_fixed_random_outputs_are_compact_and_auditable(self):
         groups = build_fixed_random_groups(

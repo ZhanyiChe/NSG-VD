@@ -38,6 +38,7 @@ from omegaconf import OmegaConf
 from loguru import logger
 from tqdm import tqdm
 import torch.nn as nn
+import torch.nn.functional as F
 import hydra
 from tabulate import tabulate
 import torch
@@ -421,7 +422,8 @@ def _build_adaptive_reference_pool(
         candidate_dataloader,
         device,
         kernel_block_size,
-        clip_cache=None):
+        clip_cache=None,
+        normalize_deep_features=False):
     raw_batches = []
     deep_batches = []
     candidate_ids = []
@@ -447,6 +449,18 @@ def _build_adaptive_reference_pool(
     candidate_deep = torch.cat(deep_batches, dim=0).to(device)
     if candidate_raw.shape[0] != len(candidate_ids):
         raise RuntimeError("candidate NSG features and IDs are misaligned")
+    normalized_candidate_deep = None
+    if normalize_deep_features:
+        candidate_deep_norms = torch.linalg.vector_norm(candidate_deep, dim=1)
+        near_zero_mask = (
+            candidate_deep_norms <= torch.finfo(candidate_deep.dtype).eps
+        )
+        if torch.any(near_zero_mask):
+            raise RuntimeError(
+                "reference candidate pool contains zero deep features: "
+                f"count={int(near_zero_mask.sum().item())}"
+            )
+        normalized_candidate_deep = F.normalize(candidate_deep, p=2, dim=1)
 
     candidate_kernel = precompute_candidate_kernel_matrix(
         candidate_deep,
@@ -472,6 +486,7 @@ def _build_adaptive_reference_pool(
         raw_features=candidate_raw,
         deep_features=candidate_deep,
         kernel_matrix=candidate_kernel,
+        normalized_deep_features=normalized_candidate_deep,
         clip_embeddings=candidate_clip_embeddings,
     )
 
@@ -937,18 +952,26 @@ def _score_adaptive_query_loader(
                     "checkpoint_hash": checkpoint_hash,
                 })
                 for selection in batch_result.selections[index]:
-                    selection_rows.append({
+                    selection_row = {
                         "generator": generator_name,
                         "query_id": query_id,
                         "query_label": query_label,
                         "reference_id": selection.reference_id,
                         "candidate_index": selection.candidate_index,
                         "rank": selection.rank,
-                        "clip_similarity": selection.similarity,
                         "reference_mode": selection_mode,
                         "top_n": int(selection_cfg.top_n),
                         "random_seed": int(selection_cfg.random_seed),
-                    })
+                    }
+                    if selection_mode == "deep_feature_topn":
+                        selection_row["deep_feature_similarity"] = (
+                            selection.similarity
+                        )
+                    else:
+                        # Preserve the existing CSV schema for every legacy
+                        # adaptive mode, including random/fixed selections.
+                        selection_row["clip_similarity"] = selection.similarity
+                    selection_rows.append(selection_row)
             query_rows.append(query_row)
 
     if not scores:
@@ -1299,6 +1322,9 @@ def main(cfg: DictConfig):
                 device,
                 int(cfg.reference_selection.kernel_block_size),
                 clip_cache=candidate_clip_cache,
+                normalize_deep_features=(
+                    reference_mode == "deep_feature_topn"
+                ),
             )
             logger.info(
                 f"Reference candidate pool: requested={cfg.reference_selection.candidate_pool_size}, "

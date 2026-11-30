@@ -15,6 +15,7 @@ from utils.reference_selection import (
     normalize_video_id,
     select_clip_bottomn,
     select_clip_topn,
+    select_deep_feature_topn,
     select_fixed_topn,
     select_random_topn,
     validate_reference_selection_mode,
@@ -30,6 +31,7 @@ class AdaptiveReferencePool:
     deep_features: torch.Tensor
     kernel_matrix: torch.Tensor
     clip_embeddings: Optional[torch.Tensor] = None
+    normalized_deep_features: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         candidate_count = len(self.video_ids)
@@ -43,6 +45,30 @@ class AdaptiveReferencePool:
             raise ValueError("deep feature count does not match reference IDs")
         if tuple(self.kernel_matrix.shape) != (candidate_count, candidate_count):
             raise ValueError("kernel matrix shape does not match reference IDs")
+        if self.normalized_deep_features is not None:
+            if tuple(self.normalized_deep_features.shape) != tuple(
+                    self.deep_features.shape):
+                raise ValueError(
+                    "normalized deep feature shape does not match deep features"
+                )
+            if self.normalized_deep_features.device != self.deep_features.device:
+                raise ValueError(
+                    "normalized deep features and deep features must share a device"
+                )
+            if self.normalized_deep_features.dtype != self.deep_features.dtype:
+                raise ValueError(
+                    "normalized deep features and deep features must share a dtype"
+                )
+            normalized_deep_norms = torch.linalg.vector_norm(
+                self.normalized_deep_features,
+                dim=1,
+            )
+            if not torch.allclose(
+                    normalized_deep_norms,
+                    torch.ones_like(normalized_deep_norms),
+                    atol=1e-4,
+                    rtol=1e-4):
+                raise ValueError("normalized deep features must be L2-normalized")
         if self.clip_embeddings is not None:
             if self.clip_embeddings.ndim != 2:
                 raise ValueError("CLIP embeddings must be two-dimensional")
@@ -152,7 +178,7 @@ def select_and_score_adaptive_batch(
     if mode == "original":
         raise ValueError(
             "adaptive batch scoring supports fixed_topn, random_topn, "
-            "clip_topn, or clip_bottomn"
+            "clip_topn, clip_bottomn, or deep_feature_topn"
         )
     if len(query_ids) != query_raw_features.shape[0]:
         raise ValueError("query ID count does not match raw query features")
@@ -168,6 +194,23 @@ def select_and_score_adaptive_batch(
             raise ValueError("query CLIP embeddings must be two-dimensional")
         if query_clip_embeddings.shape[0] != len(query_ids):
             raise ValueError("query CLIP embedding count does not match query IDs")
+
+    normalized_query_deep = None
+    if mode == "deep_feature_topn":
+        if reference_pool.normalized_deep_features is None:
+            raise ValueError(
+                "deep_feature_topn requires normalized candidate deep features"
+            )
+        query_deep_norms = torch.linalg.vector_norm(query_deep_features, dim=1)
+        if torch.any(query_deep_norms <= torch.finfo(query_deep_features.dtype).eps):
+            raise ValueError(
+                "deep_feature_topn requires non-zero query deep features"
+            )
+        normalized_query_deep = torch.nn.functional.normalize(
+            query_deep_features,
+            p=2,
+            dim=1,
+        )
 
     batch_selections = []
     for query_index, query_id in enumerate(query_ids):
@@ -191,13 +234,25 @@ def select_and_score_adaptive_batch(
                 query_clip_embeddings[query_index],
                 top_n,
             )
-        else:
+        elif mode == "clip_bottomn":
             selections = select_clip_bottomn(
                 reference_pool.video_ids,
                 reference_pool.clip_embeddings,
                 query_id,
                 query_clip_embeddings[query_index],
                 top_n,
+            )
+        elif mode == "deep_feature_topn":
+            selections = select_deep_feature_topn(
+                reference_pool.video_ids,
+                reference_pool.normalized_deep_features,
+                query_id,
+                normalized_query_deep[query_index],
+                top_n,
+            )
+        else:
+            raise ValueError(
+                f"{mode} is not supported by adaptive per-query selection"
             )
         batch_selections.append(selections)
 

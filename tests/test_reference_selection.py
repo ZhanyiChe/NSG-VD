@@ -8,6 +8,7 @@ from utils.reference_selection import (
     normalize_video_id,
     select_clip_bottomn,
     select_clip_topn,
+    select_deep_feature_topn,
     select_fixed_topn,
     select_random_topn,
     validate_reference_selection_mode,
@@ -25,6 +26,10 @@ class ReferenceSelectionTest(unittest.TestCase):
         self.assertEqual(
             validate_reference_selection_mode(" FIXED_RANDOM_AVERAGE "),
             "fixed_random_average",
+        )
+        self.assertEqual(
+            validate_reference_selection_mode(" DEEP_FEATURE_TOPN "),
+            "deep_feature_topn",
         )
         with self.assertRaisesRegex(ValueError, "Unsupported reference-selection mode"):
             validate_reference_selection_mode("nearest")
@@ -67,6 +72,33 @@ class ReferenceSelectionTest(unittest.TestCase):
                 torch.tensor([1.0, 0.0]),
                 top_n=1,
             )
+
+    def test_deep_feature_topn_uses_cosine_ranking_and_excludes_query(self):
+        candidate_ids = ["query.mp4", "near.mp4", "far.mp4", "middle.mp4"]
+        candidate_embeddings = torch.tensor([
+            [1.0, 0.0],
+            [0.8, 0.6],
+            [-1.0, 0.0],
+            [0.0, 1.0],
+        ])
+
+        selections = select_deep_feature_topn(
+            candidate_ids,
+            candidate_embeddings,
+            "QUERY.MP4",
+            torch.tensor([1.0, 0.0]),
+            top_n=2,
+        )
+
+        self.assertEqual(
+            [selection.reference_id for selection in selections],
+            ["near.mp4", "middle.mp4"],
+        )
+        self.assertEqual(
+            [selection.candidate_index for selection in selections],
+            [1, 3],
+        )
+        self.assertAlmostEqual(selections[0].similarity, 0.8)
 
     def test_clip_bottomn_sorts_ascending_and_excludes_query(self):
         candidate_ids = ["A.mp4", "query.mp4", "C.mp4", "B.mp4", "D.mp4"]
