@@ -17,9 +17,60 @@ from utils.reference_selection import (
     select_clip_topn,
     select_deep_feature_topn,
     select_fixed_topn,
+    select_nsg_pooled_topn,
     select_random_topn,
     validate_reference_selection_mode,
 )
+
+
+def build_normalized_pooled_nsg_descriptors(
+    raw_features: torch.Tensor,
+    pool_size: int,
+) -> torch.Tensor:
+    """Return L2-normalized per-video descriptors from raw NSG tensors.
+
+    Cached NSG tensors are either ``[videos, frames, height, width]`` or
+    ``[videos, frames, channels, height, width]``.  Multi-channel maps are
+    averaged within each frame so the retrieval descriptor follows the agreed
+    ``frames x pool_size x pool_size`` representation.  Each frame is then
+    adaptively average-pooled, flattened, and L2-normalized for cosine
+    retrieval.  The original raw tensor remains untouched for the downstream
+    composite-kernel calculation.
+    """
+
+    if not isinstance(raw_features, torch.Tensor):
+        raise TypeError("raw_features must be a torch.Tensor")
+    if raw_features.ndim not in {4, 5}:
+        raise ValueError(
+            "pooled NSG matching requires raw features with shape "
+            "[videos, frames, height, width] or "
+            "[videos, frames, channels, height, width]"
+        )
+    if not raw_features.is_floating_point():
+        raise TypeError("raw_features must use a floating-point dtype")
+    if raw_features.shape[0] == 0:
+        raise ValueError("raw_features must contain at least one video")
+    if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size <= 0:
+        raise ValueError("nsg_pool_size must be a positive integer")
+
+    frame_maps = (
+        raw_features.mean(dim=2)
+        if raw_features.ndim == 5
+        else raw_features
+    )
+    pooled = torch.nn.functional.adaptive_avg_pool2d(
+        frame_maps,
+        output_size=(pool_size, pool_size),
+    )
+    descriptors = pooled.flatten(1)
+    descriptor_norms = torch.linalg.vector_norm(descriptors, dim=1)
+    near_zero = descriptor_norms <= torch.finfo(descriptors.dtype).eps
+    if torch.any(near_zero):
+        raise ValueError(
+            "pooled NSG descriptors contain zero vectors: "
+            f"count={int(near_zero.sum().item())}"
+        )
+    return torch.nn.functional.normalize(descriptors, p=2, dim=1)
 
 
 @dataclass(frozen=True)
@@ -32,6 +83,8 @@ class AdaptiveReferencePool:
     kernel_matrix: torch.Tensor
     clip_embeddings: Optional[torch.Tensor] = None
     normalized_deep_features: Optional[torch.Tensor] = None
+    normalized_pooled_nsg_features: Optional[torch.Tensor] = None
+    nsg_pool_size: Optional[int] = None
 
     def __post_init__(self):
         candidate_count = len(self.video_ids)
@@ -69,6 +122,49 @@ class AdaptiveReferencePool:
                     atol=1e-4,
                     rtol=1e-4):
                 raise ValueError("normalized deep features must be L2-normalized")
+        if (self.normalized_pooled_nsg_features is None) != (self.nsg_pool_size is None):
+            raise ValueError(
+                "normalized pooled NSG features and nsg_pool_size must be provided together"
+            )
+        if self.normalized_pooled_nsg_features is not None:
+            if self.raw_features.ndim not in {4, 5}:
+                raise ValueError(
+                    "pooled NSG features require raw features with four or five dimensions"
+                )
+            if (
+                isinstance(self.nsg_pool_size, bool)
+                or not isinstance(self.nsg_pool_size, int)
+                or self.nsg_pool_size <= 0
+            ):
+                raise ValueError("nsg_pool_size must be a positive integer")
+            expected_shape = (
+                candidate_count,
+                self.raw_features.shape[1] * self.nsg_pool_size * self.nsg_pool_size,
+            )
+            if tuple(self.normalized_pooled_nsg_features.shape) != expected_shape:
+                raise ValueError(
+                    "normalized pooled NSG feature shape does not match raw features "
+                    "and nsg_pool_size"
+                )
+            if self.normalized_pooled_nsg_features.device != self.raw_features.device:
+                raise ValueError(
+                    "normalized pooled NSG features and raw features must share a device"
+                )
+            if self.normalized_pooled_nsg_features.dtype != self.raw_features.dtype:
+                raise ValueError(
+                    "normalized pooled NSG features and raw features must share a dtype"
+                )
+            pooled_nsg_norms = torch.linalg.vector_norm(
+                self.normalized_pooled_nsg_features,
+                dim=1,
+            )
+            if not torch.allclose(
+                pooled_nsg_norms,
+                torch.ones_like(pooled_nsg_norms),
+                atol=1e-4,
+                rtol=1e-4,
+            ):
+                raise ValueError("normalized pooled NSG features must be L2-normalized")
         if self.clip_embeddings is not None:
             if self.clip_embeddings.ndim != 2:
                 raise ValueError("CLIP embeddings must be two-dimensional")
@@ -178,7 +274,7 @@ def select_and_score_adaptive_batch(
     if mode == "original":
         raise ValueError(
             "adaptive batch scoring supports fixed_topn, random_topn, "
-            "clip_topn, clip_bottomn, or deep_feature_topn"
+            "clip_topn, clip_bottomn, deep_feature_topn, or nsg_pooled_topn"
         )
     if len(query_ids) != query_raw_features.shape[0]:
         raise ValueError("query ID count does not match raw query features")
@@ -210,6 +306,17 @@ def select_and_score_adaptive_batch(
             query_deep_features,
             p=2,
             dim=1,
+        )
+
+    normalized_query_nsg = None
+    if mode == "nsg_pooled_topn":
+        if reference_pool.normalized_pooled_nsg_features is None:
+            raise ValueError(
+                "nsg_pooled_topn requires normalized candidate pooled NSG features"
+            )
+        normalized_query_nsg = build_normalized_pooled_nsg_descriptors(
+            query_raw_features,
+            reference_pool.nsg_pool_size,
         )
 
     batch_selections = []
@@ -248,6 +355,14 @@ def select_and_score_adaptive_batch(
                 reference_pool.normalized_deep_features,
                 query_id,
                 normalized_query_deep[query_index],
+                top_n,
+            )
+        elif mode == "nsg_pooled_topn":
+            selections = select_nsg_pooled_topn(
+                reference_pool.video_ids,
+                reference_pool.normalized_pooled_nsg_features,
+                query_id,
+                normalized_query_nsg[query_index],
                 top_n,
             )
         else:

@@ -5,6 +5,7 @@ import torch
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
     CompactFixedRandomReferencePool,
+    build_normalized_pooled_nsg_descriptors,
     score_fixed_random_average_batch,
     select_and_score_adaptive_batch,
 )
@@ -19,9 +20,13 @@ class AdaptiveEvaluationTest(unittest.TestCase):
     def setUp(self):
         generator = torch.Generator().manual_seed(7)
         self.candidate_deep = torch.randn(5, 3, generator=generator, dtype=torch.float64)
-        self.candidate_raw = torch.randn(5, 2, 2, generator=generator, dtype=torch.float64)
+        self.candidate_raw = torch.randn(
+            5, 1, 2, 2, generator=generator, dtype=torch.float64
+        )
         self.query_deep = torch.randn(1, 3, generator=generator, dtype=torch.float64)
-        self.query_raw = torch.randn(1, 2, 2, generator=generator, dtype=torch.float64)
+        self.query_raw = torch.randn(
+            1, 1, 2, 2, generator=generator, dtype=torch.float64
+        )
         self.sigma = 2.0
         self.sigma0 = 0.5
         self.epsilon = 0.1
@@ -52,6 +57,13 @@ class AdaptiveEvaluationTest(unittest.TestCase):
                 p=2,
                 dim=1,
             ),
+            normalized_pooled_nsg_features=(
+                build_normalized_pooled_nsg_descriptors(
+                    self.candidate_raw,
+                    pool_size=2,
+                )
+            ),
+            nsg_pool_size=2,
             clip_embeddings=clip_embeddings,
         )
 
@@ -174,9 +186,98 @@ class AdaptiveEvaluationTest(unittest.TestCase):
         )
         torch.testing.assert_close(result.scores, expected, rtol=1e-12, atol=1e-12)
 
+    def test_nsg_pooled_selection_flows_into_exact_mmd_score(self):
+        result = select_and_score_adaptive_batch(
+            self.pool,
+            query_ids=["query"],
+            query_raw_features=self.query_raw,
+            query_deep_features=self.query_deep,
+            mode="nsg_pooled_topn",
+            top_n=2,
+            random_seed=42,
+            sigma=self.sigma,
+            sigma0=self.sigma0,
+            epsilon=self.epsilon,
+            is_smooth=True,
+        )
+
+        normalized_query = build_normalized_pooled_nsg_descriptors(
+            self.query_raw,
+            pool_size=2,
+        )[0]
+        similarities = torch.mv(
+            self.pool.normalized_pooled_nsg_features,
+            normalized_query,
+        )
+        expected_indices = sorted(
+            range(len(self.pool.video_ids)),
+            key=lambda index: (
+                -float(similarities[index]),
+                self.pool.video_ids[index].casefold(),
+                index,
+            ),
+        )[:2]
+        self.assertEqual(
+            [selection.candidate_index for selection in result.selections[0]],
+            expected_indices,
+        )
+        expected = slow_adaptive_mmd_scores(
+            self.candidate_deep,
+            self.candidate_raw,
+            self.query_deep,
+            self.query_raw,
+            torch.tensor([expected_indices]),
+            self.sigma,
+            self.sigma0,
+            self.epsilon,
+        )
+        torch.testing.assert_close(result.scores, expected, rtol=1e-12, atol=1e-12)
+
+    def test_pooled_nsg_descriptor_preserves_frames_and_normalizes(self):
+        raw = torch.tensor([
+            [
+                [[1.0, 3.0], [5.0, 7.0]],
+                [[2.0, 4.0], [6.0, 8.0]],
+            ]
+        ])
+
+        descriptor = build_normalized_pooled_nsg_descriptors(raw, pool_size=1)
+        expected = torch.nn.functional.normalize(
+            torch.tensor([[4.0, 5.0]]),
+            p=2,
+            dim=1,
+        )
+
+        self.assertEqual(tuple(descriptor.shape), (1, 2))
+        torch.testing.assert_close(descriptor, expected)
+
+    def test_pooled_nsg_descriptor_averages_channels_per_frame(self):
+        raw = torch.tensor([
+            [
+                [
+                    [[1.0, 3.0], [5.0, 7.0]],
+                    [[3.0, 5.0], [7.0, 9.0]],
+                ],
+                [
+                    [[2.0, 4.0], [6.0, 8.0]],
+                    [[4.0, 6.0], [8.0, 10.0]],
+                ],
+            ]
+        ])
+
+        descriptor = build_normalized_pooled_nsg_descriptors(raw, pool_size=1)
+        expected = torch.nn.functional.normalize(
+            torch.tensor([[5.0, 6.0]]),
+            p=2,
+            dim=1,
+        )
+
+        self.assertEqual(tuple(descriptor.shape), (1, 2))
+        torch.testing.assert_close(descriptor, expected)
+
     def test_fixed_selection_is_identical_for_every_query(self):
         query_deep = self.query_deep.repeat(2, 1)
-        query_raw = self.query_raw.repeat(2, 1, 1)
+        query_raw = self.query_raw.repeat(2, 1, 1, 1)
         result = select_and_score_adaptive_batch(
             self.pool,
             query_ids=["A", "different-query"],
@@ -379,6 +480,30 @@ class AdaptiveEvaluationTest(unittest.TestCase):
                 self.query_raw,
                 self.query_deep,
                 "deep_feature_topn",
+                2,
+                0,
+                self.sigma,
+                self.sigma0,
+                self.epsilon,
+                True,
+            )
+
+    def test_nsg_pooled_mode_requires_candidate_descriptors(self):
+        pool_without_nsg_descriptors = AdaptiveReferencePool(
+            video_ids=self.pool.video_ids,
+            raw_features=self.pool.raw_features,
+            deep_features=self.pool.deep_features,
+            kernel_matrix=self.pool.kernel_matrix,
+        )
+        with self.assertRaisesRegex(
+                ValueError,
+                "normalized candidate pooled NSG features"):
+            select_and_score_adaptive_batch(
+                pool_without_nsg_descriptors,
+                ["query"],
+                self.query_raw,
+                self.query_deep,
+                "nsg_pooled_topn",
                 2,
                 0,
                 self.sigma,

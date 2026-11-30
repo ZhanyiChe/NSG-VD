@@ -25,6 +25,7 @@ REFERENCE_SELECTION_MODES = frozenset(
         "clip_topn",
         "clip_bottomn",
         "deep_feature_topn",
+        "nsg_pooled_topn",
     }
 )
 _VIDEO_EXTENSIONS = frozenset({".avi", ".gif", ".mkv", ".mov", ".mp4", ".webm"})
@@ -370,6 +371,32 @@ def select_deep_feature_topn(
     The ranking deliberately reuses the exact deterministic cosine rule used
     by CLIP Top-N.  The separate public function keeps the feature provenance
     explicit in configuration, logs, and tests.
+    """
+
+    return select_clip_topn(
+        candidate_ids,
+        candidate_embeddings,
+        query_id,
+        query_embedding,
+        top_n,
+        normalization_tolerance=normalization_tolerance,
+    )
+
+
+def select_nsg_pooled_topn(
+    candidate_ids: Sequence[str],
+    candidate_embeddings: torch.Tensor,
+    query_id: str,
+    query_embedding: torch.Tensor,
+    top_n: int,
+    normalization_tolerance: float = 1e-4,
+) -> Tuple[ReferenceSelection, ...]:
+    """Select references nearest in normalized pooled-NSG feature space.
+
+    Pooling and normalization are deliberately kept outside this ranking
+    helper.  This function only applies the same deterministic cosine rule as
+    the CLIP and deep-feature Top-N modes, which keeps ID exclusion and tie
+    breaking identical across adaptive selectors.
     """
 
     return select_clip_topn(

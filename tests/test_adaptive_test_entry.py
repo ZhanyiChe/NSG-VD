@@ -18,6 +18,7 @@ from test_dMMD import (
     _evaluation_mode,
     _fixed_random_groups_hash,
     _merge_clip_cache_requests,
+    _nsg_pool_size,
     _original_reference_options,
     _real_only_metrics,
     _reference_selection_mode,
@@ -27,7 +28,10 @@ from test_dMMD import (
     test_adaptive_dMMD,
     test_dMMD as run_legacy_dMMD,
 )
-from utils.adaptive_evaluation import AdaptiveReferencePool
+from utils.adaptive_evaluation import (
+    AdaptiveReferencePool,
+    build_normalized_pooled_nsg_descriptors,
+)
 from utils.adaptive_mmd import precompute_candidate_kernel_matrix
 from utils.reference_selection import build_fixed_random_groups
 
@@ -73,10 +77,10 @@ class AdaptiveTestEntryTest(unittest.TestCase):
     def setUp(self):
         candidate_raw = torch.tensor(
             [
-                [[0.05, 0.0]],
-                [[0.2, 0.1]],
-                [[0.7, 0.8]],
-                [[1.0, 1.0]],
+                [[[0.05, 0.0]]],
+                [[[0.2, 0.1]]],
+                [[[0.7, 0.8]]],
+                [[[1.0, 1.0]]],
             ]
         )
         candidate_deep = candidate_raw.flatten(1)
@@ -98,10 +102,17 @@ class AdaptiveTestEntryTest(unittest.TestCase):
                 p=2,
                 dim=1,
             ),
+            normalized_pooled_nsg_features=(
+                build_normalized_pooled_nsg_descriptors(
+                    candidate_raw,
+                    pool_size=2,
+                )
+            ),
+            nsg_pool_size=2,
         )
         self.model = _EvaluationModel()
-        real = torch.tensor([[[0.1, 0.0]], [[0.3, 0.2]]])
-        fake = torch.tensor([[[1.5, 1.5]], [[2.0, 2.0]]])
+        real = torch.tensor([[[[0.1, 0.0]]], [[[0.3, 0.2]]]])
+        fake = torch.tensor([[[[1.5, 1.5]]], [[[2.0, 2.0]]]])
         self.loaders = {
             "real": DataLoader(_QueryDataset(real, 0, "real"), batch_size=2),
             "fake": DataLoader(_QueryDataset(fake, 1, "fake"), batch_size=2),
@@ -210,6 +221,44 @@ class AdaptiveTestEntryTest(unittest.TestCase):
         self.assertTrue(
             all("deep_feature_similarity" in row for row in selection_rows)
         )
+        self.assertTrue(all("clip_similarity" not in row for row in selection_rows))
+        for row in query_rows:
+            self.assertAlmostEqual(
+                row["mmd_score"],
+                row["mean_krr"] - 2 * row["mean_krq"] + row["kqq"],
+                places=6,
+            )
+            self.assertAlmostEqual(
+                row["decision_score"],
+                1.0 - row["mean_krq"],
+                places=6,
+            )
+            self.assertEqual(row["prediction"], int(row["decision_score"] > threshold))
+
+    def test_nsg_pooled_topn_supports_krq_only_and_auditable_similarity(self):
+        threshold = 0.35
+        metrics, query_rows, selection_rows = test_adaptive_dMMD(
+            self.model,
+            self.loaders,
+            self.pool,
+            "nsg_pooled_topn",
+            self.selection_cfg,
+            "SyntheticGenerator",
+            "/tmp/checkpoint.pth",
+            "abc123",
+            scoring_mode="krq_only",
+            scoring_threshold=threshold,
+        )
+
+        self.assertEqual(set(metrics), {"precision", "recall", "f1", "accuracy", "auroc"})
+        self.assertEqual(len(query_rows), 4)
+        self.assertEqual(len(selection_rows), 4 * self.selection_cfg.top_n)
+        self.assertTrue(
+            all(row["reference_mode"] == "nsg_pooled_topn" for row in query_rows)
+        )
+        self.assertTrue(all(row["nsg_pool_size"] == 2 for row in query_rows))
+        self.assertTrue(all("nsg_similarity" in row for row in selection_rows))
+        self.assertTrue(all(row["nsg_pool_size"] == 2 for row in selection_rows))
         self.assertTrue(all("clip_similarity" not in row for row in selection_rows))
         for row in query_rows:
             self.assertAlmostEqual(
@@ -356,6 +405,7 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             kernel_block_size=2,
         )
         self.assertIsNone(legacy_pool.normalized_deep_features)
+        self.assertIsNone(legacy_pool.normalized_pooled_nsg_features)
 
         deep_selection_pool = _build_adaptive_reference_pool(
             self.model,
@@ -374,6 +424,32 @@ class AdaptiveTestEntryTest(unittest.TestCase):
                 dim=1,
             ),
             torch.ones(len(self.pool.video_ids)),
+        )
+        self.assertIsNone(deep_selection_pool.normalized_pooled_nsg_features)
+
+        nsg_selection_pool = _build_adaptive_reference_pool(
+            self.model,
+            candidate_loader,
+            torch.device("cpu"),
+            kernel_block_size=2,
+            nsg_pool_size=2,
+        )
+        self.assertIsNone(nsg_selection_pool.normalized_deep_features)
+        self.assertEqual(nsg_selection_pool.nsg_pool_size, 2)
+        torch.testing.assert_close(
+            torch.linalg.vector_norm(
+                nsg_selection_pool.normalized_pooled_nsg_features,
+                dim=1,
+            ),
+            torch.ones(len(self.pool.video_ids)),
+        )
+        torch.testing.assert_close(
+            nsg_selection_pool.raw_features,
+            legacy_pool.raw_features,
+        )
+        torch.testing.assert_close(
+            nsg_selection_pool.deep_features,
+            legacy_pool.deep_features,
         )
 
     def test_fixed_random_outputs_are_compact_and_auditable(self):
@@ -541,6 +617,17 @@ class AdaptiveTestEntryTest(unittest.TestCase):
 
         self.assertEqual(_scoring_options(cfg), ("krq_only", 0.42))
 
+    def test_nsg_pool_size_defaults_and_validates(self):
+        self.assertEqual(_nsg_pool_size(OmegaConf.create({})), 14)
+        self.assertEqual(
+            _nsg_pool_size(OmegaConf.create({"nsg_pool_size": 28})),
+            28,
+        )
+        for invalid in (True, 0, -1, 1.5, "14"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    _nsg_pool_size(OmegaConf.create({"nsg_pool_size": invalid}))
+
     def test_scoring_configuration_rejects_unknown_mode_and_nonfinite_threshold(self):
         with self.assertRaisesRegex(ValueError, "scoring.mode"):
             _scoring_options(OmegaConf.create({
@@ -664,7 +751,7 @@ class AdaptiveTestEntryTest(unittest.TestCase):
         self.assertEqual(metrics["false_positives"], 1)
 
     def test_original_real_only_scorer_returns_one_row_per_real_query(self):
-        real = torch.tensor([[[0.1, 0.0]], [[0.3, 0.2]]])
+        real = torch.tensor([[[[0.1, 0.0]]], [[[0.3, 0.2]]]])
         loader = DataLoader(_QueryDataset(real, 0, "real"), batch_size=2)
 
         scores, rows, metrics = _score_original_real_query_loader(
@@ -691,7 +778,7 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             )
 
     def test_original_real_only_scorer_supports_krq_only(self):
-        real = torch.tensor([[[0.1, 0.0]], [[0.3, 0.2]]])
+        real = torch.tensor([[[[0.1, 0.0]]], [[[0.3, 0.2]]]])
         loader = DataLoader(_QueryDataset(real, 0, "real"), batch_size=2)
         threshold = 0.35
 
