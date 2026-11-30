@@ -4,6 +4,7 @@ import torch
 
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
+    CompactFixedRandomReferencePool,
     score_fixed_random_average_batch,
     select_and_score_adaptive_batch,
 )
@@ -214,6 +215,48 @@ class AdaptiveEvaluationTest(unittest.TestCase):
             result.mmd_score_std,
             manual_scores.std(dim=0, unbiased=False),
         )
+
+        required_indices = sorted({
+            selection.candidate_index
+            for group in groups
+            for selection in group.selections
+        })
+        candidate_to_compact = [-1] * len(self.pool.video_ids)
+        for compact_index, candidate_index in enumerate(required_indices):
+            candidate_to_compact[candidate_index] = compact_index
+        compact_group_krr = []
+        for group in groups:
+            indices = torch.tensor([
+                selection.candidate_index for selection in group.selections
+            ])
+            compact_group_krr.append(
+                self.pool.kernel_matrix.index_select(0, indices)
+                .index_select(1, indices)
+                .mean()
+            )
+        compact_pool = CompactFixedRandomReferencePool(
+            video_ids=self.pool.video_ids,
+            raw_features=self.candidate_raw[required_indices],
+            deep_features=self.candidate_deep[required_indices],
+            candidate_to_compact=tuple(candidate_to_compact),
+            group_numbers=tuple(group.group_number for group in groups),
+            group_mean_krr=torch.stack(compact_group_krr),
+        )
+        compact_result = score_fixed_random_average_batch(
+            compact_pool,
+            groups,
+            query_ids=["query"],
+            query_raw_features=self.query_raw,
+            query_deep_features=self.query_deep,
+            sigma=self.sigma,
+            sigma0=self.sigma0,
+            epsilon=self.epsilon,
+            is_smooth=True,
+        )
+        torch.testing.assert_close(compact_result.scores, result.scores)
+        torch.testing.assert_close(compact_result.mean_krr, result.mean_krr)
+        torch.testing.assert_close(compact_result.mean_krq, result.mean_krq)
+        torch.testing.assert_close(compact_result.group_scores, result.group_scores)
 
     def test_fixed_random_average_rejects_query_reference_overlap(self):
         groups = build_fixed_random_groups(self.pool.video_ids, 1, 2, 42)

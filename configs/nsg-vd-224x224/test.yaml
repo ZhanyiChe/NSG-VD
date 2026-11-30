@@ -48,6 +48,9 @@ reference_selection:
   random_seed: ${seed}
   group_num: 5 # fixed_random_average only
   group_size: 100 # fixed_random_average only
+  # Opt-in compact storage for large fixed_random_average candidate pools.
+  # The default keeps all existing experiments on the legacy full-pool path.
+  memory_efficient: false
   clip_model_name: "ViT-L-14"
   clip_pretrained: "datacomp_xl_s13b_b90k"
   clip_num_frames: 8

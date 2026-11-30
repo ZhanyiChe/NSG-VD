@@ -8,10 +8,14 @@ from utils.train_utils import *
 from utils.data_utils import *
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
+    CompactFixedRandomReferencePool,
     score_fixed_random_average_batch,
     select_and_score_adaptive_batch,
 )
-from utils.adaptive_mmd import precompute_candidate_kernel_matrix
+from utils.adaptive_mmd import (
+    composite_kernel_matrix,
+    precompute_candidate_kernel_matrix,
+)
 from utils.clip_feature_cache import (
     ClipFeatureCache,
     ClipFeatureCacheSpec,
@@ -472,6 +476,190 @@ def _build_adaptive_reference_pool(
     )
 
 
+def _candidate_video_ids(candidate_dataloader):
+    video_ids = getattr(candidate_dataloader.dataset, "video_ids", None)
+    if video_ids is None:
+        raise ValueError(
+            "reference candidate dataset must expose ordered video_ids"
+        )
+    candidate_ids = tuple(str(video_id) for video_id in video_ids)
+    if not candidate_ids:
+        raise RuntimeError("reference candidate pool is empty")
+    normalized_ids = [normalize_video_id(video_id) for video_id in candidate_ids]
+    if len(normalized_ids) != len(set(normalized_ids)):
+        raise ValueError(
+            "reference candidate pool contains duplicate normalized video IDs"
+        )
+    return candidate_ids
+
+
+@torch.no_grad()
+def _build_compact_fixed_random_reference_pool(
+        model,
+        candidate_dataloader,
+        fixed_random_groups,
+        device):
+    """Load only the union of references used by fixed random groups.
+
+    Group selection still addresses the complete ordered candidate-ID pool.
+    The compact mapping changes storage only: every selected raw/deep feature
+    and every group KRR term is computed by the same model and composite kernel
+    used by the legacy full-pool path.
+    """
+
+    candidate_ids = _candidate_video_ids(candidate_dataloader)
+    if not fixed_random_groups:
+        raise ValueError("fixed_random_groups must not be empty")
+
+    required_candidate_indices = set()
+    for group in fixed_random_groups:
+        if not group.selections:
+            raise ValueError(
+                f"fixed random group {group.group_number} must not be empty"
+            )
+        for selection in group.selections:
+            candidate_index = selection.candidate_index
+            if not 0 <= candidate_index < len(candidate_ids):
+                raise IndexError(
+                    f"group {group.group_number} contains an out-of-range candidate index"
+                )
+            if selection.reference_id != candidate_ids[candidate_index]:
+                raise ValueError(
+                    f"group {group.group_number} reference ID and candidate index are misaligned"
+                )
+            required_candidate_indices.add(candidate_index)
+
+    ordered_candidate_indices = tuple(sorted(required_candidate_indices))
+    candidate_to_compact = [-1] * len(candidate_ids)
+    compact_by_id = {}
+    for compact_index, candidate_index in enumerate(ordered_candidate_indices):
+        candidate_to_compact[candidate_index] = compact_index
+        compact_by_id[candidate_ids[candidate_index]] = compact_index
+
+    compact_count = len(ordered_candidate_indices)
+    raw_features = None
+    deep_features = None
+    loaded = [False] * compact_count
+    for inputs, labels, batch_ids in tqdm(
+            candidate_dataloader,
+            desc="Building compact fixed-random reference pool",
+            unit="batch"):
+        if not torch.all(labels == 0):
+            raise ValueError("reference candidate pool contains non-real labels")
+        batch_ids = [str(video_id) for video_id in batch_ids]
+        batch_positions = [
+            position
+            for position, video_id in enumerate(batch_ids)
+            if video_id in compact_by_id
+        ]
+        # Preserve the legacy feature-mapping batch exactly.  The TALL mapping
+        # can depend on both complete batch composition and forward-call
+        # sequence, so every candidate batch must pass through model.net even
+        # when none of its features are retained by the compact pool.
+        full_inputs = inputs.float().to(device)
+        _, full_deep = model.net(full_inputs, out_feature=True)
+        if not batch_positions:
+            continue
+
+        if raw_features is None:
+            raw_features = torch.empty(
+                (compact_count, *inputs.shape[1:]),
+                device=device,
+                dtype=torch.float32,
+            )
+        batch_position_tensor = torch.tensor(
+            batch_positions,
+            device=device,
+            dtype=torch.long,
+        )
+        selected_inputs = full_inputs.index_select(0, batch_position_tensor)
+        selected_deep = full_deep.index_select(0, batch_position_tensor)
+        if deep_features is None:
+            deep_features = torch.empty(
+                (compact_count, selected_deep.shape[1]),
+                device=device,
+                dtype=selected_deep.dtype,
+            )
+
+        compact_positions = [
+            compact_by_id[batch_ids[position]] for position in batch_positions
+        ]
+        compact_position_tensor = torch.tensor(
+            compact_positions,
+            device=device,
+            dtype=torch.long,
+        )
+        raw_features.index_copy_(0, compact_position_tensor, selected_inputs)
+        deep_features.index_copy_(
+            0,
+            compact_position_tensor,
+            selected_deep.detach(),
+        )
+        for compact_position in compact_positions:
+            if loaded[compact_position]:
+                raise ValueError(
+                    "reference candidate loader yielded a selected video more than once"
+                )
+            loaded[compact_position] = True
+
+    missing_compact_indices = [
+        index for index, was_loaded in enumerate(loaded) if not was_loaded
+    ]
+    if missing_compact_indices:
+        missing_ids = [
+            candidate_ids[ordered_candidate_indices[index]]
+            for index in missing_compact_indices[:10]
+        ]
+        raise RuntimeError(
+            "compact fixed-random reference pool is incomplete: "
+            f"{len(missing_compact_indices)} missing; first IDs: {missing_ids}"
+        )
+
+    group_mean_krr = []
+    for group in tqdm(
+            fixed_random_groups,
+            desc="Precomputing fixed-random group KRR",
+            unit="group"):
+        compact_indices = torch.tensor(
+            [
+                candidate_to_compact[selection.candidate_index]
+                for selection in group.selections
+            ],
+            device=device,
+            dtype=torch.long,
+        )
+        group_raw = raw_features.index_select(0, compact_indices)
+        group_deep = deep_features.index_select(0, compact_indices)
+        group_kernel = composite_kernel_matrix(
+            group_deep,
+            group_deep,
+            group_raw,
+            group_raw,
+            model.sigma,
+            model.sigma0_u,
+            model.ep,
+            is_smooth=model.is_smooth,
+        )
+        group_mean_krr.append(group_kernel.mean())
+
+    compact_raw_gib = (
+        raw_features.numel() * raw_features.element_size() / 1024 ** 3
+    )
+    logger.info(
+        "Compact fixed-random reference storage: "
+        f"candidates={len(candidate_ids)}, selected_union={compact_count}, "
+        f"raw_gpu_gib={compact_raw_gib:.3f}"
+    )
+    return CompactFixedRandomReferencePool(
+        video_ids=candidate_ids,
+        raw_features=raw_features,
+        deep_features=deep_features,
+        candidate_to_compact=tuple(candidate_to_compact),
+        group_numbers=tuple(group.group_number for group in fixed_random_groups),
+        group_mean_krr=torch.stack(group_mean_krr),
+    )
+
+
 def _fixed_random_groups_hash(fixed_random_groups):
     hasher = hashlib.sha256()
     for group in fixed_random_groups:
@@ -708,6 +896,9 @@ def _score_adaptive_query_loader(
                 query_row.update({
                     "random_seed": int(selection_cfg.random_seed),
                     "candidate_pool_size": len(reference_pool.video_ids),
+                    "memory_efficient": bool(
+                        getattr(selection_cfg, "memory_efficient", False)
+                    ),
                     "checkpoint_path": checkpoint_path,
                     "checkpoint_hash": checkpoint_hash,
                     "group_num": len(fixed_random_groups),
@@ -732,6 +923,9 @@ def _score_adaptive_query_loader(
                         "group_num": len(fixed_random_groups),
                         "group_size": len(group.selections),
                         "random_seed": int(selection_cfg.random_seed),
+                        "memory_efficient": bool(
+                            getattr(selection_cfg, "memory_efficient", False)
+                        ),
                         "reference_groups_hash": reference_groups_hash,
                     })
             else:
@@ -1056,20 +1250,32 @@ def main(cfg: DictConfig):
                 f"pretrained={candidate_clip_cache.spec.pretrained}, "
                 f"open_clip={candidate_clip_cache.spec.open_clip_version}"
             )
-        reference_pool = _build_adaptive_reference_pool(
-            model,
-            candidate_dataloader,
-            device,
-            int(cfg.reference_selection.kernel_block_size),
-            clip_cache=candidate_clip_cache,
-        )
         if reference_mode == _FIXED_RANDOM_AVERAGE_MODE:
+            candidate_ids = _candidate_video_ids(candidate_dataloader)
             fixed_random_groups = build_fixed_random_groups(
-                reference_pool.video_ids,
+                candidate_ids,
                 group_num=int(cfg.reference_selection.group_num),
                 group_size=int(cfg.reference_selection.group_size),
                 random_seed=int(cfg.reference_selection.random_seed),
             )
+            memory_efficient = bool(
+                cfg.reference_selection.get("memory_efficient", False)
+            )
+            if memory_efficient:
+                reference_pool = _build_compact_fixed_random_reference_pool(
+                    model,
+                    candidate_dataloader,
+                    fixed_random_groups,
+                    device,
+                )
+            else:
+                reference_pool = _build_adaptive_reference_pool(
+                    model,
+                    candidate_dataloader,
+                    device,
+                    int(cfg.reference_selection.kernel_block_size),
+                    clip_cache=None,
+                )
             reference_groups_hash = _fixed_random_groups_hash(fixed_random_groups)
             logger.info(
                 "Reference candidate pool: "
@@ -1077,10 +1283,23 @@ def main(cfg: DictConfig):
                 f"effective={len(reference_pool.video_ids)}, "
                 f"group_num={cfg.reference_selection.group_num}, "
                 f"group_size={cfg.reference_selection.group_size}, "
+                f"memory_efficient={memory_efficient}, "
                 f"split={cfg.data.ref_mode}, "
                 f"reference_groups_hash={reference_groups_hash}"
             )
         else:
+            if bool(cfg.reference_selection.get("memory_efficient", False)):
+                raise ValueError(
+                    "reference_selection.memory_efficient is supported only "
+                    "for fixed_random_average"
+                )
+            reference_pool = _build_adaptive_reference_pool(
+                model,
+                candidate_dataloader,
+                device,
+                int(cfg.reference_selection.kernel_block_size),
+                clip_cache=candidate_clip_cache,
+            )
             logger.info(
                 f"Reference candidate pool: requested={cfg.reference_selection.candidate_pool_size}, "
                 f"effective={len(reference_pool.video_ids)}, top_n={cfg.reference_selection.top_n}, "
@@ -1192,6 +1411,9 @@ def main(cfg: DictConfig):
             summary_row.update({
                 "group_num": len(fixed_random_groups),
                 "group_size": len(fixed_random_groups[0].selections),
+                "memory_efficient": bool(
+                    cfg.reference_selection.get("memory_efficient", False)
+                ),
                 "reference_groups_hash": reference_groups_hash,
             })
         pd.DataFrame([summary_row]).to_csv(summary_path, index=False)

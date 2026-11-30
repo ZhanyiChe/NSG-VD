@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader, Dataset
 from omegaconf import OmegaConf
 
 from test_dMMD import (
+    _build_compact_fixed_random_reference_pool,
     _build_decision_scores,
     _cache_query_clip_features,
     _collect_query_clip_cache_requests,
@@ -35,6 +36,9 @@ class _QueryDataset(Dataset):
         self.features = features
         self.label = label
         self.prefix = prefix
+        self.video_ids = tuple(
+            f"{self.prefix}_{index}" for index in range(self.features.shape[0])
+        )
 
     def __len__(self):
         return self.features.shape[0]
@@ -255,6 +259,44 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             )
             self.assertAlmostEqual(row["mmd_score_min"], min(matching_scores))
             self.assertAlmostEqual(row["mmd_score_max"], max(matching_scores))
+
+    def test_compact_fixed_random_pool_loads_only_group_union(self):
+        groups = build_fixed_random_groups(
+            self.pool.video_ids,
+            group_num=1,
+            group_size=2,
+            random_seed=42,
+        )
+        candidate_loader = DataLoader(
+            _QueryDataset(self.pool.raw_features, 0, "candidate"),
+            batch_size=2,
+            shuffle=False,
+        )
+        compact_pool = _build_compact_fixed_random_reference_pool(
+            self.model,
+            candidate_loader,
+            groups,
+            torch.device("cpu"),
+        )
+
+        selected_indices = sorted(
+            selection.candidate_index for selection in groups[0].selections
+        )
+        self.assertEqual(compact_pool.video_ids, self.pool.video_ids)
+        self.assertEqual(compact_pool.raw_features.shape[0], 2)
+        torch.testing.assert_close(
+            compact_pool.raw_features,
+            self.pool.raw_features[selected_indices],
+        )
+        full_indices = torch.tensor([
+            selection.candidate_index for selection in groups[0].selections
+        ])
+        expected_krr = (
+            self.pool.kernel_matrix.index_select(0, full_indices)
+            .index_select(1, full_indices)
+            .mean()
+        )
+        torch.testing.assert_close(compact_pool.group_mean_krr[0], expected_krr)
 
     def test_fixed_random_outputs_are_compact_and_auditable(self):
         groups = build_fixed_random_groups(

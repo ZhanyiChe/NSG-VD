@@ -5,7 +5,10 @@ from typing import Optional, Sequence, Tuple
 
 import torch
 
-from utils.adaptive_mmd import fast_adaptive_mmd_components
+from utils.adaptive_mmd import (
+    composite_kernel_matrix,
+    fast_adaptive_mmd_components,
+)
 from utils.reference_selection import (
     FixedRandomReferenceGroup,
     ReferenceSelection,
@@ -45,6 +48,61 @@ class AdaptiveReferencePool:
                 raise ValueError("CLIP embeddings must be two-dimensional")
             if self.clip_embeddings.shape[0] != candidate_count:
                 raise ValueError("CLIP embedding count does not match reference IDs")
+
+
+@dataclass(frozen=True)
+class CompactFixedRandomReferencePool:
+    """Full candidate IDs with compact features for fixed random groups only.
+
+    ``video_ids`` and ``candidate_to_compact`` preserve the exact candidate
+    indexing used to generate and audit the random groups.  Raw/deep tensors
+    contain only the union of references used by those groups, avoiding the
+    full candidate-pool GPU allocation.  Reference/reference kernel means are
+    precomputed once per group because fixed_random_average never needs the
+    complete candidate/candidate kernel matrix.
+    """
+
+    video_ids: Tuple[str, ...]
+    raw_features: torch.Tensor
+    deep_features: torch.Tensor
+    candidate_to_compact: Tuple[int, ...]
+    group_numbers: Tuple[int, ...]
+    group_mean_krr: torch.Tensor
+
+    def __post_init__(self):
+        candidate_count = len(self.video_ids)
+        if candidate_count == 0:
+            raise ValueError("reference pool must contain at least one candidate")
+        if len(set(self.video_ids)) != candidate_count:
+            raise ValueError("reference pool video IDs must be unique")
+        if len(self.candidate_to_compact) != candidate_count:
+            raise ValueError("candidate-to-compact mapping does not match reference IDs")
+
+        compact_count = self.raw_features.shape[0]
+        if compact_count == 0:
+            raise ValueError("compact reference pool must contain at least one feature")
+        if self.deep_features.ndim != 2 or self.deep_features.shape[0] != compact_count:
+            raise ValueError("compact raw/deep feature counts do not match")
+        if self.raw_features.device != self.deep_features.device:
+            raise ValueError("compact raw/deep features must be on the same device")
+        if self.raw_features.dtype != self.deep_features.dtype:
+            raise ValueError("compact raw/deep features must use the same dtype")
+
+        compact_indices = [index for index in self.candidate_to_compact if index >= 0]
+        if sorted(compact_indices) != list(range(compact_count)):
+            raise ValueError(
+                "candidate-to-compact mapping must cover every compact feature exactly once"
+            )
+        if len(set(self.group_numbers)) != len(self.group_numbers):
+            raise ValueError("fixed random group numbers must be unique")
+        if tuple(self.group_mean_krr.shape) != (len(self.group_numbers),):
+            raise ValueError("group KRR means do not match fixed random groups")
+        if self.group_mean_krr.device != self.deep_features.device:
+            raise ValueError("group KRR means and compact features must share a device")
+        if self.group_mean_krr.dtype != self.deep_features.dtype:
+            raise ValueError("group KRR means and compact features must share a dtype")
+        if not torch.isfinite(self.group_mean_krr).all().item():
+            raise ValueError("group KRR means contain NaN or infinity")
 
 
 @dataclass(frozen=True)
@@ -174,7 +232,7 @@ def select_and_score_adaptive_batch(
 
 @torch.no_grad()
 def score_fixed_random_average_batch(
-    reference_pool: AdaptiveReferencePool,
+    reference_pool,
     fixed_random_groups: Sequence[FixedRandomReferenceGroup],
     query_ids: Sequence[str],
     query_raw_features: torch.Tensor,
@@ -207,12 +265,20 @@ def score_fixed_random_average_batch(
             f"overlapping query IDs: {overlapping_query_ids[:10]}"
         )
 
+    compact_pool = isinstance(reference_pool, CompactFixedRandomReferencePool)
+    if compact_pool:
+        actual_group_numbers = tuple(group.group_number for group in fixed_random_groups)
+        if actual_group_numbers != reference_pool.group_numbers:
+            raise ValueError(
+                "fixed random groups do not match compact reference-pool KRR means"
+            )
+
     group_scores = []
     group_mean_krr = []
     group_mean_krq = []
     group_kqq = []
     batch_size = len(query_ids)
-    for group in fixed_random_groups:
+    for group_index, group in enumerate(fixed_random_groups):
         if not group.selections:
             raise ValueError(
                 f"fixed random group {group.group_number} must not be empty"
@@ -227,27 +293,74 @@ def score_fixed_random_average_batch(
                 raise ValueError(
                     f"group {group.group_number} reference ID and candidate index are misaligned"
                 )
-        selected_indices = torch.tensor(
-            [selection.candidate_index for selection in group.selections],
-            dtype=torch.long,
-            device=query_deep_features.device,
-        ).unsqueeze(0).expand(batch_size, -1)
-        components = fast_adaptive_mmd_components(
-            reference_pool.deep_features,
-            reference_pool.raw_features,
-            query_deep_features,
-            query_raw_features,
-            selected_indices,
-            reference_pool.kernel_matrix,
-            sigma,
-            sigma0,
-            epsilon,
-            is_smooth=is_smooth,
-        )
-        group_scores.append(components.scores)
-        group_mean_krr.append(components.mean_krr)
-        group_mean_krq.append(components.mean_krq)
-        group_kqq.append(components.kqq)
+        if compact_pool:
+            compact_indices = [
+                reference_pool.candidate_to_compact[selection.candidate_index]
+                for selection in group.selections
+            ]
+            if any(index < 0 for index in compact_indices):
+                raise ValueError(
+                    f"group {group.group_number} is missing from compact reference features"
+                )
+            selected_indices = torch.tensor(
+                compact_indices,
+                dtype=torch.long,
+                device=query_deep_features.device,
+            )
+            reference_deep = reference_pool.deep_features.index_select(
+                0, selected_indices
+            )
+            reference_raw = reference_pool.raw_features.index_select(
+                0, selected_indices
+            )
+            # Match fast_adaptive_mmd_components exactly: it evaluates one
+            # query at a time, producing a [references, 1] kernel matrix.
+            # Combining the query batch into one wider matrix changes float32
+            # GEMM rounding for these very high-dimensional raw features.
+            mean_krq = torch.stack([
+                composite_kernel_matrix(
+                    reference_deep,
+                    query_deep_features[query_index : query_index + 1],
+                    reference_raw,
+                    query_raw_features[query_index : query_index + 1],
+                    sigma,
+                    sigma0,
+                    epsilon,
+                    is_smooth=is_smooth,
+                ).mean()
+                for query_index in range(batch_size)
+            ])
+            mean_krr = reference_pool.group_mean_krr[group_index].expand(
+                batch_size
+            )
+            kqq = torch.ones_like(mean_krq)
+            scores = mean_krr - 2 * mean_krq + kqq
+            group_scores.append(scores)
+            group_mean_krr.append(mean_krr)
+            group_mean_krq.append(mean_krq)
+            group_kqq.append(kqq)
+        else:
+            selected_indices = torch.tensor(
+                [selection.candidate_index for selection in group.selections],
+                dtype=torch.long,
+                device=query_deep_features.device,
+            ).unsqueeze(0).expand(batch_size, -1)
+            components = fast_adaptive_mmd_components(
+                reference_pool.deep_features,
+                reference_pool.raw_features,
+                query_deep_features,
+                query_raw_features,
+                selected_indices,
+                reference_pool.kernel_matrix,
+                sigma,
+                sigma0,
+                epsilon,
+                is_smooth=is_smooth,
+            )
+            group_scores.append(components.scores)
+            group_mean_krr.append(components.mean_krr)
+            group_mean_krq.append(components.mean_krq)
+            group_kqq.append(components.kqq)
 
     group_scores = torch.stack(group_scores)
     group_mean_krr = torch.stack(group_mean_krr)
