@@ -26,13 +26,14 @@ from utils.reference_selection import (
 def build_normalized_pooled_nsg_descriptors(
     raw_features: torch.Tensor,
     pool_size: int,
+    channel_reduction: str = "mean",
 ) -> torch.Tensor:
     """Return L2-normalized per-video descriptors from raw NSG tensors.
 
     Cached NSG tensors are either ``[videos, frames, height, width]`` or
     ``[videos, frames, channels, height, width]``.  Multi-channel maps are
-    averaged within each frame so the retrieval descriptor follows the agreed
-    ``frames x pool_size x pool_size`` representation.  Each frame is then
+    either averaged within each frame (``channel_reduction="mean"``) or kept
+    separate (``channel_reduction="none"``).  Each resulting map is then
     adaptively average-pooled, flattened, and L2-normalized for cosine
     retrieval.  The original raw tensor remains untouched for the downstream
     composite-kernel calculation.
@@ -52,12 +53,18 @@ def build_normalized_pooled_nsg_descriptors(
         raise ValueError("raw_features must contain at least one video")
     if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size <= 0:
         raise ValueError("nsg_pool_size must be a positive integer")
+    if not isinstance(channel_reduction, str):
+        raise TypeError("nsg_channel_reduction must be a string")
+    channel_reduction = channel_reduction.strip().lower()
+    if channel_reduction not in {"mean", "none"}:
+        raise ValueError("nsg_channel_reduction must be one of: mean, none")
 
-    frame_maps = (
-        raw_features.mean(dim=2)
-        if raw_features.ndim == 5
-        else raw_features
-    )
+    if raw_features.ndim == 5 and channel_reduction == "mean":
+        frame_maps = raw_features.mean(dim=2)
+    elif raw_features.ndim == 5:
+        frame_maps = raw_features.flatten(1, 2)
+    else:
+        frame_maps = raw_features
     pooled = torch.nn.functional.adaptive_avg_pool2d(
         frame_maps,
         output_size=(pool_size, pool_size),
@@ -85,6 +92,7 @@ class AdaptiveReferencePool:
     normalized_deep_features: Optional[torch.Tensor] = None
     normalized_pooled_nsg_features: Optional[torch.Tensor] = None
     nsg_pool_size: Optional[int] = None
+    nsg_channel_reduction: str = "mean"
 
     def __post_init__(self):
         candidate_count = len(self.video_ids)
@@ -137,9 +145,22 @@ class AdaptiveReferencePool:
                 or self.nsg_pool_size <= 0
             ):
                 raise ValueError("nsg_pool_size must be a positive integer")
+            if self.nsg_channel_reduction not in {"mean", "none"}:
+                raise ValueError(
+                    "nsg_channel_reduction must be one of: mean, none"
+                )
+            channel_multiplier = (
+                self.raw_features.shape[2]
+                if self.raw_features.ndim == 5
+                and self.nsg_channel_reduction == "none"
+                else 1
+            )
             expected_shape = (
                 candidate_count,
-                self.raw_features.shape[1] * self.nsg_pool_size * self.nsg_pool_size,
+                self.raw_features.shape[1]
+                * channel_multiplier
+                * self.nsg_pool_size
+                * self.nsg_pool_size,
             )
             if tuple(self.normalized_pooled_nsg_features.shape) != expected_shape:
                 raise ValueError(
@@ -317,6 +338,7 @@ def select_and_score_adaptive_batch(
         normalized_query_nsg = build_normalized_pooled_nsg_descriptors(
             query_raw_features,
             reference_pool.nsg_pool_size,
+            reference_pool.nsg_channel_reduction,
         )
 
     batch_selections = []

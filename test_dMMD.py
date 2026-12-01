@@ -108,6 +108,22 @@ def _nsg_pool_size(selection_cfg):
     return pool_size
 
 
+def _nsg_channel_reduction(selection_cfg):
+    """Return the validated channel reduction used for NSG retrieval."""
+
+    channel_reduction = selection_cfg.get("nsg_channel_reduction", "mean")
+    if not isinstance(channel_reduction, str):
+        raise ValueError(
+            "reference_selection.nsg_channel_reduction must be one of: mean, none"
+        )
+    channel_reduction = channel_reduction.strip().lower()
+    if channel_reduction not in {"mean", "none"}:
+        raise ValueError(
+            "reference_selection.nsg_channel_reduction must be one of: mean, none"
+        )
+    return channel_reduction
+
+
 def _build_decision_scores(mmd_scores, mean_krq, mode):
     """Map auditable kernel components to a high-means-fake decision score."""
 
@@ -434,7 +450,8 @@ def _build_adaptive_reference_pool(
         kernel_block_size,
         clip_cache=None,
         normalize_deep_features=False,
-        nsg_pool_size=None):
+        nsg_pool_size=None,
+        nsg_channel_reduction="mean"):
     raw_batches = []
     deep_batches = []
     candidate_ids = []
@@ -477,6 +494,7 @@ def _build_adaptive_reference_pool(
         normalized_candidate_nsg = build_normalized_pooled_nsg_descriptors(
             candidate_raw,
             nsg_pool_size,
+            nsg_channel_reduction,
         )
 
     candidate_kernel = precompute_candidate_kernel_matrix(
@@ -506,6 +524,7 @@ def _build_adaptive_reference_pool(
         normalized_deep_features=normalized_candidate_deep,
         normalized_pooled_nsg_features=normalized_candidate_nsg,
         nsg_pool_size=nsg_pool_size,
+        nsg_channel_reduction=nsg_channel_reduction,
         clip_embeddings=candidate_clip_embeddings,
     )
 
@@ -972,6 +991,9 @@ def _score_adaptive_query_loader(
                 })
                 if selection_mode == "nsg_pooled_topn":
                     query_row["nsg_pool_size"] = reference_pool.nsg_pool_size
+                    query_row["nsg_channel_reduction"] = (
+                        reference_pool.nsg_channel_reduction
+                    )
                 for selection in batch_result.selections[index]:
                     selection_row = {
                         "generator": generator_name,
@@ -991,6 +1013,9 @@ def _score_adaptive_query_loader(
                     elif selection_mode == "nsg_pooled_topn":
                         selection_row["nsg_similarity"] = selection.similarity
                         selection_row["nsg_pool_size"] = reference_pool.nsg_pool_size
+                        selection_row["nsg_channel_reduction"] = (
+                            reference_pool.nsg_channel_reduction
+                        )
                     else:
                         # Preserve the existing CSV schema for every legacy
                         # adaptive mode, including random/fixed selections.
@@ -1125,6 +1150,11 @@ def main(cfg: DictConfig):
         _nsg_pool_size(cfg.reference_selection)
         if reference_mode == "nsg_pooled_topn"
         else None
+    )
+    nsg_channel_reduction = (
+        _nsg_channel_reduction(cfg.reference_selection)
+        if reference_mode == "nsg_pooled_topn"
+        else "mean"
     )
     scoring_mode, scoring_threshold = _scoring_options(cfg)
     if scoring_mode == "krq_only" and bool(cfg.regression):
@@ -1355,11 +1385,13 @@ def main(cfg: DictConfig):
                     reference_mode == "deep_feature_topn"
                 ),
                 nsg_pool_size=nsg_pool_size,
+                nsg_channel_reduction=nsg_channel_reduction,
             )
             logger.info(
                 f"Reference candidate pool: requested={cfg.reference_selection.candidate_pool_size}, "
                 f"effective={len(reference_pool.video_ids)}, top_n={cfg.reference_selection.top_n}, "
-                f"split={cfg.data.ref_mode}, nsg_pool_size={nsg_pool_size}"
+                f"split={cfg.data.ref_mode}, nsg_pool_size={nsg_pool_size}, "
+                f"nsg_channel_reduction={nsg_channel_reduction}"
             )
     elif cfg.data.get("ref_models", None) is not None and cfg.data.get("ref_ratio", None) is not None:
         feature_ref, ref_data = get_ref_features_multi_source(

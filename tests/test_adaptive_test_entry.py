@@ -18,6 +18,7 @@ from test_dMMD import (
     _evaluation_mode,
     _fixed_random_groups_hash,
     _merge_clip_cache_requests,
+    _nsg_channel_reduction,
     _nsg_pool_size,
     _original_reference_options,
     _real_only_metrics,
@@ -257,8 +258,14 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             all(row["reference_mode"] == "nsg_pooled_topn" for row in query_rows)
         )
         self.assertTrue(all(row["nsg_pool_size"] == 2 for row in query_rows))
+        self.assertTrue(
+            all(row["nsg_channel_reduction"] == "mean" for row in query_rows)
+        )
         self.assertTrue(all("nsg_similarity" in row for row in selection_rows))
         self.assertTrue(all(row["nsg_pool_size"] == 2 for row in selection_rows))
+        self.assertTrue(
+            all(row["nsg_channel_reduction"] == "mean" for row in selection_rows)
+        )
         self.assertTrue(all("clip_similarity" not in row for row in selection_rows))
         for row in query_rows:
             self.assertAlmostEqual(
@@ -433,9 +440,11 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             torch.device("cpu"),
             kernel_block_size=2,
             nsg_pool_size=2,
+            nsg_channel_reduction="none",
         )
         self.assertIsNone(nsg_selection_pool.normalized_deep_features)
         self.assertEqual(nsg_selection_pool.nsg_pool_size, 2)
+        self.assertEqual(nsg_selection_pool.nsg_channel_reduction, "none")
         torch.testing.assert_close(
             torch.linalg.vector_norm(
                 nsg_selection_pool.normalized_pooled_nsg_features,
@@ -627,6 +636,21 @@ class AdaptiveTestEntryTest(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaisesRegex(ValueError, "positive integer"):
                     _nsg_pool_size(OmegaConf.create({"nsg_pool_size": invalid}))
+
+    def test_nsg_channel_reduction_defaults_normalizes_and_validates(self):
+        self.assertEqual(_nsg_channel_reduction(OmegaConf.create({})), "mean")
+        self.assertEqual(
+            _nsg_channel_reduction(
+                OmegaConf.create({"nsg_channel_reduction": " NONE "})
+            ),
+            "none",
+        )
+        for invalid in (None, True, "sum", 3):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "mean, none"):
+                    _nsg_channel_reduction(
+                        OmegaConf.create({"nsg_channel_reduction": invalid})
+                    )
 
     def test_scoring_configuration_rejects_unknown_mode_and_nonfinite_threshold(self):
         with self.assertRaisesRegex(ValueError, "scoring.mode"):

@@ -275,6 +275,56 @@ class AdaptiveEvaluationTest(unittest.TestCase):
         self.assertEqual(tuple(descriptor.shape), (1, 2))
         torch.testing.assert_close(descriptor, expected)
 
+    def test_pooled_nsg_descriptor_can_preserve_channels(self):
+        raw = torch.tensor([
+            [
+                [
+                    [[1.0, 3.0], [5.0, 7.0]],
+                    [[3.0, 5.0], [7.0, 9.0]],
+                ],
+                [
+                    [[2.0, 4.0], [6.0, 8.0]],
+                    [[4.0, 6.0], [8.0, 10.0]],
+                ],
+            ]
+        ])
+
+        descriptor = build_normalized_pooled_nsg_descriptors(
+            raw,
+            pool_size=1,
+            channel_reduction="none",
+        )
+        expected = torch.nn.functional.normalize(
+            torch.tensor([[4.0, 6.0, 5.0, 7.0]]),
+            p=2,
+            dim=1,
+        )
+
+        self.assertEqual(tuple(descriptor.shape), (1, 4))
+        torch.testing.assert_close(descriptor, expected)
+
+    def test_pooled_nsg_descriptor_rejects_unknown_channel_reduction(self):
+        with self.assertRaisesRegex(ValueError, "mean, none"):
+            build_normalized_pooled_nsg_descriptors(
+                self.candidate_raw,
+                pool_size=1,
+                channel_reduction="sum",
+            )
+
+    def test_full_resolution_none_matches_direct_flatten(self):
+        generator = torch.Generator().manual_seed(13)
+        raw = torch.randn(2, 3, 4, 5, 5, generator=generator)
+
+        descriptor = build_normalized_pooled_nsg_descriptors(
+            raw,
+            pool_size=5,
+            channel_reduction="none",
+        )
+        expected = torch.nn.functional.normalize(raw.flatten(1), p=2, dim=1)
+
+        self.assertEqual(tuple(descriptor.shape), (2, 3 * 4 * 5 * 5))
+        torch.testing.assert_close(descriptor, expected)
+
     def test_fixed_selection_is_identical_for_every_query(self):
         query_deep = self.query_deep.repeat(2, 1)
         query_raw = self.query_raw.repeat(2, 1, 1, 1)

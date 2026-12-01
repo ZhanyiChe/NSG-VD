@@ -56,6 +56,7 @@ reference_selection:
   clip_num_frames: 8
   clip_batch_size: 32
   nsg_pool_size: 14 # nsg_pooled_topn only: per-frame adaptive average-pooling size
+  nsg_channel_reduction: "mean" # nsg_pooled_topn only: mean | none
   kernel_block_size: 16
   feature_cache_dir: "${data.data_path}/clip_features"
   selection_output_file: "reference_selection.csv"
