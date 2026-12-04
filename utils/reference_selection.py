@@ -26,6 +26,7 @@ REFERENCE_SELECTION_MODES = frozenset(
         "clip_bottomn",
         "deep_feature_topn",
         "nsg_pooled_topn",
+        "nsg_statistics_topn",
     }
 )
 _VIDEO_EXTENSIONS = frozenset({".avi", ".gif", ".mkv", ".mov", ".mp4", ".webm"})
@@ -398,6 +399,26 @@ def select_nsg_pooled_topn(
     the CLIP and deep-feature Top-N modes, which keeps ID exclusion and tie
     breaking identical across adaptive selectors.
     """
+
+    return select_clip_topn(
+        candidate_ids,
+        candidate_embeddings,
+        query_id,
+        query_embedding,
+        top_n,
+        normalization_tolerance=normalization_tolerance,
+    )
+
+
+def select_nsg_statistics_topn(
+    candidate_ids: Sequence[str],
+    candidate_embeddings: torch.Tensor,
+    query_id: str,
+    query_embedding: torch.Tensor,
+    top_n: int,
+    normalization_tolerance: float = 1e-4,
+) -> Tuple[ReferenceSelection, ...]:
+    """Select references nearest in normalized NSG-statistics space."""
 
     return select_clip_topn(
         candidate_ids,

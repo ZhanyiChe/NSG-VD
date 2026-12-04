@@ -5,7 +5,9 @@ import torch
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
     CompactFixedRandomReferencePool,
+    build_normalized_nsg_statistical_descriptors,
     build_normalized_pooled_nsg_descriptors,
+    normalize_nsg_statistics,
     score_fixed_random_average_batch,
     select_and_score_adaptive_batch,
 )
@@ -64,6 +66,12 @@ class AdaptiveEvaluationTest(unittest.TestCase):
                 )
             ),
             nsg_pool_size=2,
+            normalized_nsg_statistical_features=(
+                build_normalized_nsg_statistical_descriptors(
+                    self.candidate_raw,
+                )
+            ),
+            nsg_statistics=("mean", "std", "mean_abs", "rms", "max_abs"),
             clip_embeddings=clip_embeddings,
         )
 
@@ -233,6 +241,52 @@ class AdaptiveEvaluationTest(unittest.TestCase):
         )
         torch.testing.assert_close(result.scores, expected, rtol=1e-12, atol=1e-12)
 
+    def test_nsg_statistics_selection_flows_into_exact_mmd_score(self):
+        result = select_and_score_adaptive_batch(
+            self.pool,
+            query_ids=["query"],
+            query_raw_features=self.query_raw,
+            query_deep_features=self.query_deep,
+            mode="nsg_statistics_topn",
+            top_n=2,
+            random_seed=42,
+            sigma=self.sigma,
+            sigma0=self.sigma0,
+            epsilon=self.epsilon,
+            is_smooth=True,
+        )
+
+        normalized_query = build_normalized_nsg_statistical_descriptors(
+            self.query_raw,
+        )[0]
+        similarities = torch.mv(
+            self.pool.normalized_nsg_statistical_features,
+            normalized_query,
+        )
+        expected_indices = sorted(
+            range(len(self.pool.video_ids)),
+            key=lambda index: (
+                -float(similarities[index]),
+                self.pool.video_ids[index].casefold(),
+                index,
+            ),
+        )[:2]
+        self.assertEqual(
+            [selection.candidate_index for selection in result.selections[0]],
+            expected_indices,
+        )
+        expected = slow_adaptive_mmd_scores(
+            self.candidate_deep,
+            self.candidate_raw,
+            self.query_deep,
+            self.query_raw,
+            torch.tensor([expected_indices]),
+            self.sigma,
+            self.sigma0,
+            self.epsilon,
+        )
+        torch.testing.assert_close(result.scores, expected, rtol=1e-12, atol=1e-12)
+
     def test_pooled_nsg_descriptor_preserves_frames_and_normalizes(self):
         raw = torch.tensor([
             [
@@ -324,6 +378,51 @@ class AdaptiveEvaluationTest(unittest.TestCase):
 
         self.assertEqual(tuple(descriptor.shape), (2, 3 * 4 * 5 * 5))
         torch.testing.assert_close(descriptor, expected)
+
+    def test_nsg_statistical_descriptor_has_expected_values_and_order(self):
+        raw = torch.tensor([[[[[1.0, 2.0], [3.0, 4.0]]]]])
+        statistics = ("mean", "std", "mean_abs", "rms", "max_abs")
+
+        descriptor = build_normalized_nsg_statistical_descriptors(
+            raw,
+            statistics,
+        )
+        expected_raw = torch.tensor([[
+            2.5,
+            1.25 ** 0.5,
+            2.5,
+            7.5 ** 0.5,
+            4.0,
+        ]])
+        expected = torch.nn.functional.normalize(expected_raw, p=2, dim=1)
+
+        self.assertEqual(tuple(descriptor.shape), (1, 5))
+        torch.testing.assert_close(descriptor, expected)
+
+    def test_nsg_statistical_descriptor_preserves_frames_and_channels(self):
+        raw = torch.arange(1, 1 + 2 * 3 * 2 * 2, dtype=torch.float32).reshape(
+            1, 2, 3, 2, 2
+        )
+        descriptor = build_normalized_nsg_statistical_descriptors(
+            raw,
+            ("mean", "std"),
+        )
+
+        self.assertEqual(tuple(descriptor.shape), (1, 2 * 3 * 2))
+        torch.testing.assert_close(
+            torch.linalg.vector_norm(descriptor, dim=1),
+            torch.ones(1),
+        )
+
+    def test_nsg_statistics_specification_validates_names_and_duplicates(self):
+        self.assertEqual(
+            normalize_nsg_statistics([" MEAN ", "Std"]),
+            ("mean", "std"),
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            normalize_nsg_statistics(["median"])
+        with self.assertRaisesRegex(ValueError, "unique"):
+            normalize_nsg_statistics(["mean", "mean"])
 
     def test_fixed_selection_is_identical_for_every_query(self):
         query_deep = self.query_deep.repeat(2, 1)

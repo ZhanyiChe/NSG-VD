@@ -20,6 +20,7 @@ from test_dMMD import (
     _merge_clip_cache_requests,
     _nsg_channel_reduction,
     _nsg_pool_size,
+    _nsg_statistics,
     _original_reference_options,
     _real_only_metrics,
     _reference_selection_mode,
@@ -31,6 +32,7 @@ from test_dMMD import (
 )
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
+    build_normalized_nsg_statistical_descriptors,
     build_normalized_pooled_nsg_descriptors,
 )
 from utils.adaptive_mmd import precompute_candidate_kernel_matrix
@@ -110,6 +112,10 @@ class AdaptiveTestEntryTest(unittest.TestCase):
                 )
             ),
             nsg_pool_size=2,
+            normalized_nsg_statistical_features=(
+                build_normalized_nsg_statistical_descriptors(candidate_raw)
+            ),
+            nsg_statistics=("mean", "std", "mean_abs", "rms", "max_abs"),
         )
         self.model = _EvaluationModel()
         real = torch.tensor([[[[0.1, 0.0]]], [[[0.3, 0.2]]]])
@@ -265,6 +271,51 @@ class AdaptiveTestEntryTest(unittest.TestCase):
         self.assertTrue(all(row["nsg_pool_size"] == 2 for row in selection_rows))
         self.assertTrue(
             all(row["nsg_channel_reduction"] == "mean" for row in selection_rows)
+        )
+        self.assertTrue(all("clip_similarity" not in row for row in selection_rows))
+        for row in query_rows:
+            self.assertAlmostEqual(
+                row["mmd_score"],
+                row["mean_krr"] - 2 * row["mean_krq"] + row["kqq"],
+                places=6,
+            )
+            self.assertAlmostEqual(
+                row["decision_score"],
+                1.0 - row["mean_krq"],
+                places=6,
+            )
+            self.assertEqual(row["prediction"], int(row["decision_score"] > threshold))
+
+    def test_nsg_statistics_topn_supports_krq_only_and_auditable_similarity(self):
+        threshold = 0.35
+        metrics, query_rows, selection_rows = test_adaptive_dMMD(
+            self.model,
+            self.loaders,
+            self.pool,
+            "nsg_statistics_topn",
+            self.selection_cfg,
+            "SyntheticGenerator",
+            "/tmp/checkpoint.pth",
+            "abc123",
+            scoring_mode="krq_only",
+            scoring_threshold=threshold,
+        )
+
+        expected_statistics = "mean|std|mean_abs|rms|max_abs"
+        self.assertEqual(set(metrics), {"precision", "recall", "f1", "accuracy", "auroc"})
+        self.assertEqual(len(query_rows), 4)
+        self.assertEqual(len(selection_rows), 4 * self.selection_cfg.top_n)
+        self.assertTrue(
+            all(row["reference_mode"] == "nsg_statistics_topn" for row in query_rows)
+        )
+        self.assertTrue(
+            all(row["nsg_statistics"] == expected_statistics for row in query_rows)
+        )
+        self.assertTrue(
+            all("nsg_statistical_similarity" in row for row in selection_rows)
+        )
+        self.assertTrue(
+            all(row["nsg_statistics"] == expected_statistics for row in selection_rows)
         )
         self.assertTrue(all("clip_similarity" not in row for row in selection_rows))
         for row in query_rows:
@@ -455,6 +506,21 @@ class AdaptiveTestEntryTest(unittest.TestCase):
         torch.testing.assert_close(
             nsg_selection_pool.raw_features,
             legacy_pool.raw_features,
+        )
+        statistics_selection_pool = _build_adaptive_reference_pool(
+            self.model,
+            candidate_loader,
+            torch.device("cpu"),
+            kernel_block_size=2,
+            nsg_statistics=("mean", "std"),
+        )
+        self.assertEqual(
+            statistics_selection_pool.nsg_statistics,
+            ("mean", "std"),
+        )
+        self.assertEqual(
+            tuple(statistics_selection_pool.normalized_nsg_statistical_features.shape),
+            (len(self.pool.video_ids), 2),
         )
         torch.testing.assert_close(
             nsg_selection_pool.deep_features,
@@ -651,6 +717,20 @@ class AdaptiveTestEntryTest(unittest.TestCase):
                     _nsg_channel_reduction(
                         OmegaConf.create({"nsg_channel_reduction": invalid})
                     )
+
+    def test_nsg_statistics_defaults_normalizes_and_validates(self):
+        self.assertEqual(
+            _nsg_statistics(OmegaConf.create({})),
+            ("mean", "std", "mean_abs", "rms", "max_abs"),
+        )
+        self.assertEqual(
+            _nsg_statistics(OmegaConf.create({"nsg_statistics": [" RMS ", "Mean"]})),
+            ("rms", "mean"),
+        )
+        for invalid in ([], "mean", ["median"], ["mean", "mean"]):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    _nsg_statistics(OmegaConf.create({"nsg_statistics": invalid}))
 
     def test_scoring_configuration_rejects_unknown_mode_and_nonfinite_threshold(self):
         with self.assertRaisesRegex(ValueError, "scoring.mode"):

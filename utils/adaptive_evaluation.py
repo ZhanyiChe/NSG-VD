@@ -18,9 +18,92 @@ from utils.reference_selection import (
     select_deep_feature_topn,
     select_fixed_topn,
     select_nsg_pooled_topn,
+    select_nsg_statistics_topn,
     select_random_topn,
     validate_reference_selection_mode,
 )
+
+
+SUPPORTED_NSG_STATISTICS = (
+    "mean",
+    "std",
+    "mean_abs",
+    "rms",
+    "max_abs",
+)
+
+
+def normalize_nsg_statistics(statistics: Sequence[str]) -> Tuple[str, ...]:
+    """Validate and normalize an ordered NSG-statistics specification."""
+
+    if isinstance(statistics, (str, bytes)):
+        raise ValueError("nsg_statistics must be a non-empty sequence of names")
+    try:
+        statistics = tuple(statistics)
+    except TypeError as error:
+        raise ValueError(
+            "nsg_statistics must be a non-empty sequence of names"
+        ) from error
+    if not statistics:
+        raise ValueError("nsg_statistics must be a non-empty sequence of names")
+    if any(not isinstance(statistic, str) for statistic in statistics):
+        raise ValueError("every nsg_statistics entry must be a string")
+    normalized = tuple(statistic.strip().lower() for statistic in statistics)
+    unsupported = tuple(
+        statistic
+        for statistic in normalized
+        if statistic not in SUPPORTED_NSG_STATISTICS
+    )
+    if unsupported:
+        raise ValueError(
+            "unsupported nsg_statistics entries: "
+            f"{unsupported}; supported: {SUPPORTED_NSG_STATISTICS}"
+        )
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("nsg_statistics entries must be unique")
+    return normalized
+
+
+def build_normalized_nsg_statistical_descriptors(
+    raw_features: torch.Tensor,
+    statistics: Sequence[str] = SUPPORTED_NSG_STATISTICS,
+) -> torch.Tensor:
+    """Return normalized per-video vectors of per-frame/channel statistics."""
+
+    if not isinstance(raw_features, torch.Tensor):
+        raise TypeError("raw_features must be a torch.Tensor")
+    if raw_features.ndim not in {4, 5}:
+        raise ValueError(
+            "NSG statistics require raw features with shape "
+            "[videos, frames, height, width] or "
+            "[videos, frames, channels, height, width]"
+        )
+    if not raw_features.is_floating_point():
+        raise TypeError("raw_features must use a floating-point dtype")
+    if raw_features.shape[0] == 0:
+        raise ValueError("raw_features must contain at least one video")
+    statistics = normalize_nsg_statistics(statistics)
+    features = raw_features.unsqueeze(2) if raw_features.ndim == 4 else raw_features
+    spatial_dims = (-2, -1)
+    statistic_values = {
+        "mean": lambda: features.mean(dim=spatial_dims),
+        "std": lambda: features.std(dim=spatial_dims, unbiased=False),
+        "mean_abs": lambda: features.abs().mean(dim=spatial_dims),
+        "rms": lambda: features.square().mean(dim=spatial_dims).sqrt(),
+        "max_abs": lambda: features.abs().amax(dim=spatial_dims),
+    }
+    descriptors = torch.stack(
+        [statistic_values[statistic]() for statistic in statistics],
+        dim=-1,
+    ).flatten(1)
+    descriptor_norms = torch.linalg.vector_norm(descriptors, dim=1)
+    near_zero = descriptor_norms <= torch.finfo(descriptors.dtype).eps
+    if torch.any(near_zero):
+        raise ValueError(
+            "NSG statistical descriptors contain zero vectors: "
+            f"count={int(near_zero.sum().item())}"
+        )
+    return torch.nn.functional.normalize(descriptors, p=2, dim=1)
 
 
 def build_normalized_pooled_nsg_descriptors(
@@ -93,6 +176,8 @@ class AdaptiveReferencePool:
     normalized_pooled_nsg_features: Optional[torch.Tensor] = None
     nsg_pool_size: Optional[int] = None
     nsg_channel_reduction: str = "mean"
+    normalized_nsg_statistical_features: Optional[torch.Tensor] = None
+    nsg_statistics: Tuple[str, ...] = ()
 
     def __post_init__(self):
         candidate_count = len(self.video_ids)
@@ -186,6 +271,48 @@ class AdaptiveReferencePool:
                 rtol=1e-4,
             ):
                 raise ValueError("normalized pooled NSG features must be L2-normalized")
+        if (self.normalized_nsg_statistical_features is None) != (
+            len(self.nsg_statistics) == 0
+        ):
+            raise ValueError(
+                "normalized NSG statistical features and nsg_statistics "
+                "must be provided together"
+            )
+        if self.normalized_nsg_statistical_features is not None:
+            statistics = normalize_nsg_statistics(self.nsg_statistics)
+            channel_count = self.raw_features.shape[2] if self.raw_features.ndim == 5 else 1
+            expected_shape = (
+                candidate_count,
+                self.raw_features.shape[1] * channel_count * len(statistics),
+            )
+            if tuple(self.normalized_nsg_statistical_features.shape) != expected_shape:
+                raise ValueError(
+                    "normalized NSG statistical feature shape does not match "
+                    "raw features and nsg_statistics"
+                )
+            if self.normalized_nsg_statistical_features.device != self.raw_features.device:
+                raise ValueError(
+                    "normalized NSG statistical features and raw features "
+                    "must share a device"
+                )
+            if self.normalized_nsg_statistical_features.dtype != self.raw_features.dtype:
+                raise ValueError(
+                    "normalized NSG statistical features and raw features "
+                    "must share a dtype"
+                )
+            statistical_norms = torch.linalg.vector_norm(
+                self.normalized_nsg_statistical_features,
+                dim=1,
+            )
+            if not torch.allclose(
+                statistical_norms,
+                torch.ones_like(statistical_norms),
+                atol=1e-4,
+                rtol=1e-4,
+            ):
+                raise ValueError(
+                    "normalized NSG statistical features must be L2-normalized"
+                )
         if self.clip_embeddings is not None:
             if self.clip_embeddings.ndim != 2:
                 raise ValueError("CLIP embeddings must be two-dimensional")
@@ -295,7 +422,8 @@ def select_and_score_adaptive_batch(
     if mode == "original":
         raise ValueError(
             "adaptive batch scoring supports fixed_topn, random_topn, "
-            "clip_topn, clip_bottomn, deep_feature_topn, or nsg_pooled_topn"
+            "clip_topn, clip_bottomn, deep_feature_topn, nsg_pooled_topn, "
+            "or nsg_statistics_topn"
         )
     if len(query_ids) != query_raw_features.shape[0]:
         raise ValueError("query ID count does not match raw query features")
@@ -339,6 +467,20 @@ def select_and_score_adaptive_batch(
             query_raw_features,
             reference_pool.nsg_pool_size,
             reference_pool.nsg_channel_reduction,
+        )
+
+    normalized_query_nsg_statistics = None
+    if mode == "nsg_statistics_topn":
+        if reference_pool.normalized_nsg_statistical_features is None:
+            raise ValueError(
+                "nsg_statistics_topn requires normalized candidate NSG "
+                "statistical features"
+            )
+        normalized_query_nsg_statistics = (
+            build_normalized_nsg_statistical_descriptors(
+                query_raw_features,
+                reference_pool.nsg_statistics,
+            )
         )
 
     batch_selections = []
@@ -385,6 +527,14 @@ def select_and_score_adaptive_batch(
                 reference_pool.normalized_pooled_nsg_features,
                 query_id,
                 normalized_query_nsg[query_index],
+                top_n,
+            )
+        elif mode == "nsg_statistics_topn":
+            selections = select_nsg_statistics_topn(
+                reference_pool.video_ids,
+                reference_pool.normalized_nsg_statistical_features,
+                query_id,
+                normalized_query_nsg_statistics[query_index],
                 top_n,
             )
         else:

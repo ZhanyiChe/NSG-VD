@@ -40,7 +40,7 @@ data:
   val_batch_size: 24
 
 reference_selection:
-  mode: original # original | fixed_topn | random_topn | fixed_random_average | clip_topn | clip_bottomn | deep_feature_topn | nsg_pooled_topn
+  mode: original # original | fixed_topn | random_topn | fixed_random_average | clip_topn | clip_bottomn | deep_feature_topn | nsg_pooled_topn | nsg_statistics_topn
   save_original_query_scores: false
   auto_cache_query_features: true
   top_n: 100
@@ -57,6 +57,7 @@ reference_selection:
   clip_batch_size: 32
   nsg_pool_size: 14 # nsg_pooled_topn only: per-frame adaptive average-pooling size
   nsg_channel_reduction: "mean" # nsg_pooled_topn only: mean | none
+  nsg_statistics: [mean, std, mean_abs, rms, max_abs] # nsg_statistics_topn only
   kernel_block_size: 16
   feature_cache_dir: "${data.data_path}/clip_features"
   selection_output_file: "reference_selection.csv"

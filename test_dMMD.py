@@ -9,7 +9,9 @@ from utils.data_utils import *
 from utils.adaptive_evaluation import (
     AdaptiveReferencePool,
     CompactFixedRandomReferencePool,
+    build_normalized_nsg_statistical_descriptors,
     build_normalized_pooled_nsg_descriptors,
+    normalize_nsg_statistics,
     score_fixed_random_average_batch,
     select_and_score_adaptive_batch,
 )
@@ -122,6 +124,17 @@ def _nsg_channel_reduction(selection_cfg):
             "reference_selection.nsg_channel_reduction must be one of: mean, none"
         )
     return channel_reduction
+
+
+def _nsg_statistics(selection_cfg):
+    """Return the validated ordered statistics used for NSG retrieval."""
+
+    return normalize_nsg_statistics(
+        selection_cfg.get(
+            "nsg_statistics",
+            ("mean", "std", "mean_abs", "rms", "max_abs"),
+        )
+    )
 
 
 def _build_decision_scores(mmd_scores, mean_krq, mode):
@@ -451,7 +464,8 @@ def _build_adaptive_reference_pool(
         clip_cache=None,
         normalize_deep_features=False,
         nsg_pool_size=None,
-        nsg_channel_reduction="mean"):
+        nsg_channel_reduction="mean",
+        nsg_statistics=None):
     raw_batches = []
     deep_batches = []
     candidate_ids = []
@@ -496,6 +510,14 @@ def _build_adaptive_reference_pool(
             nsg_pool_size,
             nsg_channel_reduction,
         )
+    normalized_candidate_nsg_statistics = None
+    if nsg_statistics is not None:
+        normalized_candidate_nsg_statistics = (
+            build_normalized_nsg_statistical_descriptors(
+                candidate_raw,
+                nsg_statistics,
+            )
+        )
 
     candidate_kernel = precompute_candidate_kernel_matrix(
         candidate_deep,
@@ -525,6 +547,8 @@ def _build_adaptive_reference_pool(
         normalized_pooled_nsg_features=normalized_candidate_nsg,
         nsg_pool_size=nsg_pool_size,
         nsg_channel_reduction=nsg_channel_reduction,
+        normalized_nsg_statistical_features=normalized_candidate_nsg_statistics,
+        nsg_statistics=tuple(nsg_statistics) if nsg_statistics is not None else (),
         clip_embeddings=candidate_clip_embeddings,
     )
 
@@ -994,6 +1018,10 @@ def _score_adaptive_query_loader(
                     query_row["nsg_channel_reduction"] = (
                         reference_pool.nsg_channel_reduction
                     )
+                elif selection_mode == "nsg_statistics_topn":
+                    query_row["nsg_statistics"] = "|".join(
+                        reference_pool.nsg_statistics
+                    )
                 for selection in batch_result.selections[index]:
                     selection_row = {
                         "generator": generator_name,
@@ -1015,6 +1043,13 @@ def _score_adaptive_query_loader(
                         selection_row["nsg_pool_size"] = reference_pool.nsg_pool_size
                         selection_row["nsg_channel_reduction"] = (
                             reference_pool.nsg_channel_reduction
+                        )
+                    elif selection_mode == "nsg_statistics_topn":
+                        selection_row["nsg_statistical_similarity"] = (
+                            selection.similarity
+                        )
+                        selection_row["nsg_statistics"] = "|".join(
+                            reference_pool.nsg_statistics
                         )
                     else:
                         # Preserve the existing CSV schema for every legacy
@@ -1155,6 +1190,11 @@ def main(cfg: DictConfig):
         _nsg_channel_reduction(cfg.reference_selection)
         if reference_mode == "nsg_pooled_topn"
         else "mean"
+    )
+    nsg_statistics = (
+        _nsg_statistics(cfg.reference_selection)
+        if reference_mode == "nsg_statistics_topn"
+        else None
     )
     scoring_mode, scoring_threshold = _scoring_options(cfg)
     if scoring_mode == "krq_only" and bool(cfg.regression):
@@ -1386,12 +1426,14 @@ def main(cfg: DictConfig):
                 ),
                 nsg_pool_size=nsg_pool_size,
                 nsg_channel_reduction=nsg_channel_reduction,
+                nsg_statistics=nsg_statistics,
             )
             logger.info(
                 f"Reference candidate pool: requested={cfg.reference_selection.candidate_pool_size}, "
                 f"effective={len(reference_pool.video_ids)}, top_n={cfg.reference_selection.top_n}, "
                 f"split={cfg.data.ref_mode}, nsg_pool_size={nsg_pool_size}, "
-                f"nsg_channel_reduction={nsg_channel_reduction}"
+                f"nsg_channel_reduction={nsg_channel_reduction}, "
+                f"nsg_statistics={nsg_statistics}"
             )
     elif cfg.data.get("ref_models", None) is not None and cfg.data.get("ref_ratio", None) is not None:
         feature_ref, ref_data = get_ref_features_multi_source(
