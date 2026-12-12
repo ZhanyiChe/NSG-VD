@@ -179,3 +179,7 @@ results/
 exp_results/
 test/
 Baselines/
+
+# Local v6 evaluation model packages and backup
+/v6_eval/weight/
+/v6_eval/weight-backup.c8gHeJ/
