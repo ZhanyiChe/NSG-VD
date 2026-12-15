@@ -23,6 +23,25 @@ from torch.utils.tensorboard import SummaryWriter
 
 CHECKPOINT_FORMAT_VERSION = 1
 RESUME_CHECKPOINT_NAME = "last_training_state.pth"
+PRIMARY_VAL_SETTING = "refMSRVTT-testMSRVTT"
+VAL_SETTINGS = {
+    PRIMARY_VAL_SETTING: {
+        "ref_model": "MSR-VTT",
+        "real_model": "MSR-VTT",
+    },
+    "refMSRVTT-testK400": {
+        "ref_model": "MSR-VTT",
+        "real_model": "Kinetics-400",
+    },
+    "refK400-testMSRVTT": {
+        "ref_model": "Kinetics-400",
+        "real_model": "MSR-VTT",
+    },
+    "refK400-testK400": {
+        "ref_model": "Kinetics-400",
+        "real_model": "Kinetics-400",
+    },
+}
 
 
 def _capture_rng_state():
@@ -40,6 +59,47 @@ def _restore_rng_state(rng_state):
     torch.set_rng_state(rng_state["torch"])
     if torch.cuda.is_available() and rng_state["cuda"] is not None:
         torch.cuda.set_rng_state_all(rng_state["cuda"])
+
+
+def _write_validation_results(writer, setting_name, results, global_step):
+    """Write one validation setting without colliding with other settings."""
+    for fake, _, auroc in results:
+        metric_name = "Mean" if fake == "Mean" else fake
+        writer.add_scalar(
+            f"val/{setting_name}/{metric_name}_AUROC",
+            auroc,
+            global_step=global_step,
+        )
+
+
+def _run_all_validation_settings(run_validation_setting):
+    """Run all settings while preserving the original validation RNG effect."""
+    rng_state_before_original_validation = _capture_rng_state()
+    results = {
+        PRIMARY_VAL_SETTING: run_validation_setting(PRIMARY_VAL_SETTING)
+    }
+    rng_state_after_original_validation = _capture_rng_state()
+
+    # Use the same MSR-VTT validation shuffle with the alternative reference.
+    _restore_rng_state(rng_state_before_original_validation)
+    results["refK400-testMSRVTT"] = run_validation_setting(
+        "refK400-testMSRVTT"
+    )
+    _restore_rng_state(rng_state_after_original_validation)
+
+    # Use the same K400 validation shuffle for both reference distributions.
+    rng_state_before_k400_validation = _capture_rng_state()
+    results["refMSRVTT-testK400"] = run_validation_setting(
+        "refMSRVTT-testK400"
+    )
+    _restore_rng_state(rng_state_before_k400_validation)
+    results["refK400-testK400"] = run_validation_setting(
+        "refK400-testK400"
+    )
+
+    # Additional settings must not affect the next epoch's training RNG state.
+    _restore_rng_state(rng_state_after_original_validation)
+    return results
 
 
 def _training_signature(cfg):
@@ -93,7 +153,8 @@ def _load_training_checkpoint(path, cfg):
 
 
 def _save_training_checkpoint(path, model, optimizer, completed_epoch, global_step,
-                              best_val_auroc, last_val_results, last_val_global_step, cfg):
+                              best_val_auroc, last_val_results, last_val_global_step, cfg,
+                              best_val_aurocs=None, last_val_results_by_setting=None):
     checkpoint = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
         "model_state_dict": model.state_dict(),
@@ -107,6 +168,10 @@ def _save_training_checkpoint(path, model, optimizer, completed_epoch, global_st
         "training_signature": _training_signature(cfg),
         "config": OmegaConf.to_container(cfg, resolve=True),
     }
+    if best_val_aurocs is not None:
+        checkpoint["best_val_aurocs"] = dict(best_val_aurocs)
+    if last_val_results_by_setting is not None:
+        checkpoint["last_val_results_by_setting"] = dict(last_val_results_by_setting)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     temporary_path = f"{path}.tmp"
     torch.save(checkpoint, temporary_path)
@@ -133,19 +198,37 @@ def main(cfg: DictConfig):
         best_val_auroc = float(resume_checkpoint["best_val_auroc"])
         last_val_results = resume_checkpoint["last_val_results"]
         last_val_global_step = resume_checkpoint["last_val_global_step"]
+        best_val_aurocs = {
+            setting_name: -float("inf") for setting_name in VAL_SETTINGS
+        }
+        best_val_aurocs.update(resume_checkpoint.get("best_val_aurocs", {}))
+        if "best_val_aurocs" not in resume_checkpoint:
+            best_val_aurocs[PRIMARY_VAL_SETTING] = best_val_auroc
+        best_val_auroc = float(best_val_aurocs[PRIMARY_VAL_SETTING])
+        last_val_results_by_setting = {
+            setting_name: None for setting_name in VAL_SETTINGS
+        }
+        last_val_results_by_setting.update(
+            resume_checkpoint.get("last_val_results_by_setting", {})
+        )
+        if "last_val_results_by_setting" not in resume_checkpoint:
+            last_val_results_by_setting[PRIMARY_VAL_SETTING] = last_val_results
         if start_epoch >= cfg.trainer.max_epochs:
             raise ValueError(
                 f"Resume checkpoint already completed {start_epoch} epochs, but "
                 f"trainer.max_epochs is {cfg.trainer.max_epochs}."
             )
         writer = SummaryWriter(log_dir=log_dir, purge_step=global_step)
-        if last_val_results is not None and last_val_global_step == global_step:
-            for fake, real, auroc in last_val_results:
-                writer.add_scalar(f"val/{fake}_{real}_AUROC", auroc, global_step=global_step)
+        if last_val_global_step == global_step:
+            for setting_name, setting_results in last_val_results_by_setting.items():
+                if setting_results is not None:
+                    _write_validation_results(
+                        writer, setting_name, setting_results, global_step
+                    )
             writer.flush()
         logger.info(
             f"Resuming from {resume_path}: completed_epoch={start_epoch}, "
-            f"global_step={global_step}, best_val_auroc={best_val_auroc:.6f}, "
+            f"global_step={global_step}, best_val_aurocs={best_val_aurocs}, "
             f"tensorboard_purge_step={global_step}"
         )
     else:
@@ -154,6 +237,12 @@ def main(cfg: DictConfig):
         best_val_auroc = - float("inf")
         last_val_results = None
         last_val_global_step = None
+        best_val_aurocs = {
+            setting_name: -float("inf") for setting_name in VAL_SETTINGS
+        }
+        last_val_results_by_setting = {
+            setting_name: None for setting_name in VAL_SETTINGS
+        }
         writer = SummaryWriter(log_dir=log_dir)
 
     set_seed(cfg.seed)
@@ -230,6 +319,67 @@ def main(cfg: DictConfig):
             val_loaders = get_data_loaders_for_mmd(cfg.data, val_datasets, batch_size=cfg.data.val_batch_size)
             val_dataloaders[f"{fake_model}/{real_model}"] = val_loaders
 
+    # Keep the original MSR-VTT validation construction above unchanged. Build
+    # only the additional Kinetics-400 data here, then restore RNG state so data
+    # setup for the new validation settings cannot change the training sequence.
+    rng_state_after_original_data_setup = _capture_rng_state()
+    k400_ref_loader = get_ref_dataloader(
+        cfg.data,
+        "Kinetics-400",
+        mode="test",
+        filter_frames=filter_frames,
+        resolution_size=cfg.data.resolution_size,
+    )
+    k400_val_dataloaders = {}
+    for fake_model in generation_models["fake"]["val"]:
+        val_datasets = get_score_datasets(
+            cfg.data,
+            "val",
+            real_model="Kinetics-400",
+            generation_model=fake_model,
+            load_len=cfg.data.val_load_len,
+            filter=False,
+            pn_ratio=1,
+            filter_frames=filter_frames,
+            resolution_size=cfg.data.resolution_size,
+        )
+        val_loaders = get_data_loaders_for_mmd(
+            cfg.data, val_datasets, batch_size=cfg.data.val_batch_size
+        )
+        k400_val_dataloaders[f"{fake_model}/Kinetics-400"] = val_loaders
+    _restore_rng_state(rng_state_after_original_data_setup)
+
+    val_dataloaders_by_real_model = {
+        "MSR-VTT": val_dataloaders,
+        "Kinetics-400": k400_val_dataloaders,
+    }
+
+    def run_validation_setting(setting_name):
+        setting = VAL_SETTINGS[setting_name]
+        validation_loaders = val_dataloaders_by_real_model[setting["real_model"]]
+        if setting["ref_model"] == "MSR-VTT":
+            if cfg.data.get("ref_models", None) is not None and ref_loaders is not None:
+                return val_dMMD(
+                    model,
+                    validation_loaders,
+                    ref_dataloaders=ref_loaders,
+                    ref_len=cfg.data.ref_load_len,
+                    global_step=global_step,
+                    writer=None,
+                    ref_ratio=cfg.data.ref_ratio,
+                )
+            reference_loader = ref_loader
+        else:
+            reference_loader = k400_ref_loader
+        return val_dMMD(
+            model,
+            validation_loaders,
+            ref_dataloader=reference_loader,
+            ref_len=cfg.data.ref_load_len,
+            global_step=global_step,
+            writer=None,
+        )
+
     # ----------------------------------- Train ---------------------------------- #
     if cfg.trainer.optimizer.name == "adam":
         optimizer = optim.Adam(model.parameters(), lr=cfg.trainer.optimizer.lr, weight_decay=cfg.trainer.optimizer.weight_decay)
@@ -275,25 +425,59 @@ def main(cfg: DictConfig):
                 train_info = " | ".join([f"{key}: {value:.4e}" if isinstance(value, float) else f"{key}: {value}"
                              for key, value in train_results.items()])
                 if (epoch+1) % cfg.trainer.val_check_interval == 0:
-                    if cfg.data.get("ref_models", None) is not None and ref_loaders is not None:
-                        val_results = val_dMMD(model, val_dataloaders, ref_dataloaders=ref_loaders, ref_len=cfg.data.ref_load_len, global_step=global_step, writer=writer, ref_ratio=cfg.data.ref_ratio)
-                    else:
-                        val_results = val_dMMD(model, val_dataloaders, ref_dataloader=ref_loader, ref_len=cfg.data.ref_load_len, global_step=global_step, writer=writer)
-                    last_val_results = val_results
-                    last_val_global_step = global_step
-                    val_info = tabulate(val_results, headers=["Fake", "Real", "Auroc"], tablefmt="grid")
-                    logger.info(
-                        f"Epoch {epoch+1:2}/{cfg.trainer.max_epochs:2}\nTrain Info: {train_info} \n{val_info}"
+                    val_results_by_setting = _run_all_validation_settings(
+                        run_validation_setting
                     )
 
-                    val_auroc = val_results[-1][-1]
-                    if val_auroc > best_val_auroc:
-                        logger.info(f"Current auroc({val_auroc:.4f}) > Best auroc({best_val_auroc:.4f})")
-                        best_val_auroc = val_auroc
-                        best_model_save_path = os.path.join(cfg.save_ckpt_path, f"best_ckpt.pth")
-                        os.makedirs(os.path.dirname(best_model_save_path), exist_ok=True)
-                        torch.save(model.state_dict(), best_model_save_path)
-                        logger.success(f"Model saved at {best_model_save_path}")
+                    last_val_results_by_setting = val_results_by_setting
+                    last_val_results = val_results_by_setting[PRIMARY_VAL_SETTING]
+                    last_val_global_step = global_step
+                    for setting_name in VAL_SETTINGS:
+                        val_results = val_results_by_setting[setting_name]
+                        _write_validation_results(
+                            writer, setting_name, val_results, global_step
+                        )
+                        val_info = tabulate(
+                            val_results,
+                            headers=["Fake", "Real", "Auroc"],
+                            tablefmt="grid",
+                        )
+                        logger.info(
+                            f"Epoch {epoch+1:2}/{cfg.trainer.max_epochs:2}\n"
+                            f"Validation Setting: {setting_name}\n"
+                            f"Train Info: {train_info} \n{val_info}"
+                        )
+
+                        val_auroc = val_results[-1][-1]
+                        if val_auroc > best_val_aurocs[setting_name]:
+                            logger.info(
+                                f"[{setting_name}] Current auroc({val_auroc:.4f}) > "
+                                f"Best auroc({best_val_aurocs[setting_name]:.4f})"
+                            )
+                            best_val_aurocs[setting_name] = val_auroc
+                            best_model_save_path = os.path.join(
+                                cfg.save_ckpt_path,
+                                f"best_ckpt_{setting_name}.pth",
+                            )
+                            os.makedirs(
+                                os.path.dirname(best_model_save_path), exist_ok=True
+                            )
+                            torch.save(model.state_dict(), best_model_save_path)
+                            logger.success(f"Model saved at {best_model_save_path}")
+
+                            # Preserve the original checkpoint name for existing
+                            # evaluation scripts and downstream commands.
+                            if setting_name == PRIMARY_VAL_SETTING:
+                                legacy_best_model_save_path = os.path.join(
+                                    cfg.save_ckpt_path, "best_ckpt.pth"
+                                )
+                                torch.save(
+                                    model.state_dict(), legacy_best_model_save_path
+                                )
+                                logger.success(
+                                    f"Model saved at {legacy_best_model_save_path}"
+                                )
+                    best_val_auroc = best_val_aurocs[PRIMARY_VAL_SETTING]
                 if cfg.data.feature_type == "score":
                     ckpt_path = os.path.join(cfg.save_ckpt_path, f"ckpt_{epoch+1}.pth")
                     os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
@@ -317,6 +501,8 @@ def main(cfg: DictConfig):
                         last_val_results,
                         last_val_global_step,
                         cfg,
+                        best_val_aurocs=best_val_aurocs,
+                        last_val_results_by_setting=last_val_results_by_setting,
                     )
                     logger.success(
                         f"Resume checkpoint saved at {resume_checkpoint_path} "
